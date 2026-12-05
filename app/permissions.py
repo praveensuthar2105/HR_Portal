@@ -14,8 +14,10 @@ class PermissionCheck:
     reason: str = ""
 
 
+# System-managed fields that neither users nor the chatbot may overwrite directly.
 PROTECTED_FIELDS = frozenset({"id", "created_at", "updated_at", "source"})
 
+# Per-role allowlists enforced on both UI CRUD endpoints and chatbot Safe Actions.
 ROLE_CAPABILITIES: dict[str, dict[str, Any]] = {
     "viewer": {
         "label": "Audit Viewer",

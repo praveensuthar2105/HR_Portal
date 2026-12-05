@@ -295,6 +295,9 @@ input:focus, select:focus, textarea:focus { outline: 2px solid #93c5fd; border-c
 .csv-summary-bar { display: flex; gap: 10px; flex-wrap: wrap; margin-bottom: 10px; }
 .csv-header-map { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 12px; }
 .csv-commit-bar { display: flex; justify-content: space-between; align-items: center; margin-top: 12px; }
+.csv-edit-grid { display: grid; grid-template-columns: repeat(3, minmax(120px, 1fr)); gap: 6px; margin-bottom: 4px; }
+.csv-edit { width: 100%; padding: 4px 7px; font-size: 12px; border-radius: 6px; }
+.csv-edit-wide { grid-column: span 2; }
 
 .diff-strip {
   display: inline-flex;

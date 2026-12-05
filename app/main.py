@@ -37,7 +37,7 @@ SAMPLE_DIR = BASE_DIR / "sample_data"
 
 
 def _seed_default_policy_embeddings() -> None:
-    """Pre-seed or refresh the sample Word policy document and its RAG embeddings on startup."""
+    """Pre-seed or refresh the sample Word policy document and its embeddings on startup."""
     sample_path = SAMPLE_DIR / "hiring_policy.docx"
     if not sample_path.exists():
         return
@@ -47,7 +47,6 @@ def _seed_default_policy_embeddings() -> None:
         if not rows:
             rag.ingest_policy_document(conn, sample_path.name, sample_path.read_bytes())
         else:
-            settings = get_settings()
             for r in rows:
                 if r["filename"] == sample_path.name:
                     stale_table_order = conn.execute(
@@ -57,13 +56,11 @@ def _seed_default_policy_embeddings() -> None:
                         """,
                         (r["id"],),
                     ).fetchone()
-                    needs_reembed = settings.has_external_llm and r["embedding_backend"] == "local-tfidf"
-                    if stale_table_order or needs_reembed:
+                    if stale_table_order:
                         rag.delete_policy_document(conn, r["id"])
                         rag.ingest_policy_document(conn, sample_path.name, sample_path.read_bytes())
                     break
-            rag._reindex_local_tfidf(conn)
-            conn.commit()
+            rag.reembed_pending_policies(conn)
     finally:
         conn.close()
 
@@ -100,7 +97,7 @@ def health() -> dict[str, Any]:
     settings = get_settings()
     return {
         "status": "ok",
-        "llm_provider": settings.llm_provider if settings.has_external_llm else "local-rag",
+        "llm_provider": settings.llm_provider if settings.has_external_llm else "api-key-required",
         "rag_top_k": settings.rag_top_k,
         "rag_min_score": settings.rag_min_score,
     }

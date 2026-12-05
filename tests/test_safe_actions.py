@@ -105,3 +105,34 @@ def test_role_boundaries_for_viewer_hiring_manager_and_protected_fields(client):
     action_id = hm_ok["proposed_action"]["id"]
     forbidden = client.post(f"/api/actions/{action_id}/approve", headers=viewer_headers)
     assert forbidden.status_code == 403
+
+
+def test_hr_can_fix_candidate_email_via_safe_action_while_manager_is_blocked(client):
+    hr_headers = auth_headers(client, "hr@portal.local", "hr1234")
+    hm_headers = auth_headers(client, "manager@portal.local", "manager123")
+
+    cand = client.post(
+        "/api/candidates",
+        headers=hr_headers,
+        json={"full_name": "Kabir Singh", "email": "kabir.bad-email", "current_stage": "applied"},
+    ).json()
+
+    # Hiring manager cannot edit candidate email
+    hm_denied = client.post(
+        "/api/chat",
+        headers=hm_headers,
+        json={"message": "Fix Kabir Singh email to kabir.singh@gmail.com"},
+    ).json()
+    assert hm_denied["permission_denied"] is True
+
+    # HR can propose and approve the email fix
+    hr_prop = client.post(
+        "/api/chat",
+        headers=hr_headers,
+        json={"message": "Fix Kabir Singh email to kabir.singh@gmail.com"},
+    ).json()
+    assert hr_prop["proposed_action"]["after_state"] == {"email": "kabir.singh@gmail.com"}
+
+    client.post(f"/api/actions/{hr_prop['proposed_action']['id']}/approve", headers=hr_headers)
+    updated = client.get(f"/api/candidates/{cand['id']}", headers=hr_headers).json()["candidate"]
+    assert updated["email"] == "kabir.singh@gmail.com"

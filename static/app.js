@@ -24,6 +24,7 @@ function escapeHtml(val) {
     .replace(/'/g, "&#39;");
 }
 
+// Escape HTML first to prevent XSS, then render simple bold/italic/code formatting.
 function renderMarkdown(text) {
   let html = escapeHtml(text);
   html = html.replace(/\*\*(.+?)\*\*/g, "<strong>$1</strong>");
@@ -92,11 +93,11 @@ function applyRoleUi() {
   $("policy-sample-btn").disabled = !p.can_manage_policies;
 
   if (state.user.role === "recruiter") {
-    $("role-banner").textContent = "Permissions (HR Recruiter): Full CRUD on jobs & candidates, CSV cleaning/import, policy RAG uploads, and Safe Action approval.";
+    $("role-banner").textContent = "HR Recruiter: Full access to jobs, candidates, CSV imports, policies, and approval actions.";
   } else if (state.user.role === "hiring_manager") {
-    $("role-banner").textContent = "Permissions (Hiring Manager): Can add notes and move candidates up to 'interview'. Blocked from offer/hired stages, job edits, CSV import, and deletions.";
+    $("role-banner").textContent = "Hiring Manager: Can add notes and move candidates up to 'interview'. Cannot edit jobs, issue offers, import CSVs, or delete records.";
   } else {
-    $("role-banner").textContent = "Permissions (Audit Viewer): Read-only access. Cannot modify records or approve Safe Actions.";
+    $("role-banner").textContent = "Audit Viewer: Read-only access. Cannot edit records or approve AI actions.";
   }
   if (!canMutate) {
     $("cand-save-btn").disabled = true;
@@ -118,7 +119,8 @@ async function refreshAll() {
   state.actions = actions;
   state.auditLogs = logs;
 
-  $("rag-mode-badge").textContent = `RAG: ${health.llm_provider}`;
+  $("rag-mode-badge").textContent =
+    health.llm_provider === "api-key-required" ? "AI: API key needed" : `AI: ${health.llm_provider}`;
   renderKpis();
   renderJobSelectors();
   renderCandidates();
@@ -150,16 +152,26 @@ function renderJobSelectors() {
   $("cand-job").innerHTML = `<option value="">Unassigned</option>${options}`;
 }
 
+function isValidEmailFormat(email) {
+  return Boolean(email && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email));
+}
+
+function needsHrReview(c) {
+  return !c.email || !isValidEmailFormat(c.email) || c.notice_period_days === null || c.notice_period_days === undefined;
+}
+
 function getFilteredCandidates() {
   const q = $("cand-search").value.trim().toLowerCase();
   const jobVal = $("cand-job-filter").value;
   const stageVal = $("cand-stage-filter").value;
   const soonOnly = $("cand-soon-filter").checked;
+  const reviewOnly = $("cand-review-filter").checked;
 
   return state.candidates.filter((c) => {
     if (jobVal && String(c.job_id || "") !== jobVal) return false;
     if (stageVal && c.current_stage !== stageVal) return false;
     if (soonOnly && (c.notice_period_days === null || c.notice_period_days > 30 || c.current_stage === "rejected")) return false;
+    if (reviewOnly && !needsHrReview(c)) return false;
     if (q) {
       const hay = `${c.full_name} ${c.email || ""} ${c.skills || ""} ${c.job_title || ""}`.toLowerCase();
       if (!hay.includes(q)) return false;
@@ -185,38 +197,45 @@ function renderCandidates() {
   const allowedStages = state.permissions?.allowed_stages || [];
   const canMoveStage = state.permissions?.candidate_fields?.includes("current_stage");
 
-  $("candidates-tbody").innerHTML = list
-    .map((c) => {
-      const stageOptions = STAGES.map(
-        (s) =>
-          `<option value="${s}" ${c.current_stage === s ? "selected" : ""} ${
-            !allowedStages.includes(s) ? "disabled" : ""
-          }>${s}</option>`
-      ).join("");
-      return `
-        <tr>
-          <td>
-            <strong>${escapeHtml(c.full_name)}</strong>
-            <div class="muted">${escapeHtml(c.email || "No email")}</div>
-          </td>
-          <td>${escapeHtml(c.job_title || "Unassigned")}</td>
-          <td>
-            ${
-              canMoveStage
-                ? `<select class="stage-select" data-cand-id="${c.id}">${stageOptions}</select>`
-                : `<span class="stage-pill stage-${c.current_stage}">${c.current_stage}</span>`
-            }
-          </td>
-          <td>${formatNoticeBadge(c.notice_period_days)}</td>
-          <td>${escapeHtml(c.skills || "—")}</td>
-          <td><code>${escapeHtml(c.source)}</code></td>
-          <td>
-            <button type="button" class="btn btn-secondary btn-sm inspect-cand-btn" data-id="${c.id}">HR Check</button>
-          </td>
-        </tr>
-      `;
-    })
-    .join("");
+  $("candidates-tbody").innerHTML = list.length
+    ? list
+        .map((c) => {
+          const stageOptions = STAGES.map(
+            (s) =>
+              `<option value="${s}" ${c.current_stage === s ? "selected" : ""} ${
+                !allowedStages.includes(s) ? "disabled" : ""
+              }>${s}</option>`
+          ).join("");
+          const emailWarning =
+            c.email && !isValidEmailFormat(c.email)
+              ? `<span style="color:#b45309;">&#9888; ${escapeHtml(c.email)}</span>`
+              : escapeHtml(c.email || "No email");
+          const actionLabel = state.permissions?.can_mutate_ui ? "Check / Edit" : "View";
+          return `
+            <tr>
+              <td>
+                <strong>${escapeHtml(c.full_name)}</strong>
+                <div class="muted">${emailWarning}</div>
+              </td>
+              <td>${escapeHtml(c.job_title || "Unassigned")}</td>
+              <td>
+                ${
+                  canMoveStage
+                    ? `<select class="stage-select" data-cand-id="${c.id}">${stageOptions}</select>`
+                    : `<span class="stage-pill stage-${c.current_stage}">${c.current_stage}</span>`
+                }
+              </td>
+              <td>${formatNoticeBadge(c.notice_period_days)}</td>
+              <td>${escapeHtml(c.skills || "—")}</td>
+              <td><code>${escapeHtml(c.source)}</code></td>
+              <td>
+                <button type="button" class="btn btn-secondary btn-sm inspect-cand-btn" data-id="${c.id}">${actionLabel}</button>
+              </td>
+            </tr>
+          `;
+        })
+        .join("")
+    : `<tr><td colspan="7" class="muted" style="text-align:center;padding:20px;">No candidates match your current filters.</td></tr>`;
 
   $("candidates-kanban").innerHTML = STAGES.map((stage) => {
     const colItems = list.filter((c) => c.current_stage === stage);
@@ -286,10 +305,12 @@ function renderPolicies() {
       <div class="policy-item">
         <div>
           <strong>${escapeHtml(p.filename)}</strong>
-          <div class="muted">${p.chunk_count} RAG chunks • backend: <code>${escapeHtml(p.embedding_backend)}</code></div>
+          <div class="muted">${p.chunk_count} sections &bull; <code>${escapeHtml(
+            p.embedding_backend === "api-key-required" ? "Needs API key in .env" : p.embedding_backend
+          )}</code></div>
         </div>
         <div style="display:flex;gap:6px;">
-          <button type="button" class="btn btn-secondary btn-sm view-chunks-btn" data-id="${p.id}">Inspect Chunks</button>
+          <button type="button" class="btn btn-secondary btn-sm view-chunks-btn" data-id="${p.id}">View Sections</button>
           ${
             canDelete
               ? `<button type="button" class="btn btn-ghost btn-sm del-policy-btn" data-id="${p.id}">Delete</button>`
@@ -364,18 +385,31 @@ function renderAuditLogs() {
     .join("");
 }
 
-function renderCsvReport(report) {
-  state.csvPreview = report;
-  $("csv-report").classList.remove("hidden");
-  const s = report.summary;
+function updateCsvSummaryBar() {
+  if (!state.csvPreview) return;
+  const rows = state.csvPreview.rows;
+  const readyCount = rows.filter((r) => r.status === "ready").length;
+  const dupCount = rows.filter((r) => r.status === "duplicate").length;
+  const invalidCount = rows.filter((r) => r.status === "invalid").length;
+  state.csvPreview.summary.ready = readyCount;
+  state.csvPreview.summary.duplicates = dupCount;
+  state.csvPreview.summary.invalid = invalidCount;
+
+  const s = state.csvPreview.summary;
   $("csv-summary-bar").innerHTML = `
-    <span class="kpi-pill">File <strong>${escapeHtml(report.filename)}</strong></span>
+    <span class="kpi-pill">File <strong>${escapeHtml(state.csvPreview.filename)}</strong></span>
     <span class="kpi-pill">Total Rows <strong>${s.total_rows}</strong></span>
     <span class="kpi-pill">Ready <strong>${s.ready}</strong></span>
     <span class="kpi-pill">Duplicates Flagged <strong>${s.duplicates}</strong></span>
     <span class="kpi-pill">Invalid <strong>${s.invalid}</strong></span>
     <span class="kpi-pill">Fields Cleaned <strong>${s.fields_cleaned}</strong></span>
   `;
+}
+
+function renderCsvReport(report) {
+  state.csvPreview = report;
+  $("csv-report").classList.remove("hidden");
+  updateCsvSummaryBar();
   $("csv-header-map").innerHTML = Object.entries(report.header_mapping)
     .map(([raw, clean]) => `<span class="diff-strip"><span class="diff-raw">${escapeHtml(raw)}</span>&rarr;<span class="diff-clean">${escapeHtml(clean)}</span></span>`)
     .join("");
@@ -392,16 +426,28 @@ function renderCsvReport(report) {
             .join("")
         : `<span class="muted">Already clean</span>`;
       const warnHtml = r.warnings.length
-        ? `<div class="muted" style="color:#b45309;">&#9888; ${r.warnings.map(escapeHtml).join("; ")}</div>`
+        ? `<div class="muted" style="color:#b45309;margin-top:4px;">&#9888; ${r.warnings.map(escapeHtml).join("; ")}</div>`
         : "";
+      const stageOptions = STAGES.map(
+        (s) => `<option value="${s}" ${c.current_stage === s ? "selected" : ""}>${s}</option>`
+      ).join("");
       return `
-        <tr>
+        <tr data-csv-row="${idx}">
           <td><input type="checkbox" class="csv-row-check" data-idx="${idx}" ${r.include ? "checked" : ""} ${r.status !== "ready" ? "disabled" : ""} /></td>
           <td>#${r.row_number}</td>
-          <td><span class="stage-pill">${escapeHtml(r.status)}</span></td>
+          <td><span class="stage-pill csv-status-pill" data-idx="${idx}">${escapeHtml(r.status)}</span></td>
           <td>
-            <strong>${escapeHtml(c.full_name || "(Missing)")}</strong>
-            <div class="muted">${escapeHtml(c.email || "No email")} • ${escapeHtml(c.job_title || "Unassigned")} • <code>${escapeHtml(c.current_stage)}</code> • Notice: ${c.notice_period_days ?? "TBD"}d</div>
+            <div class="csv-edit-grid">
+              <input type="text" class="csv-edit" data-idx="${idx}" data-field="full_name" value="${escapeHtml(c.full_name || "")}" placeholder="Full name *" title="Full Name" />
+              <input type="text" class="csv-edit" data-idx="${idx}" data-field="email" value="${escapeHtml(c.email || "")}" placeholder="Email" title="Email" />
+              <input type="text" class="csv-edit" data-idx="${idx}" data-field="phone" value="${escapeHtml(c.phone || "")}" placeholder="Phone" title="Phone" />
+              <input type="text" class="csv-edit" data-idx="${idx}" data-field="job_title" value="${escapeHtml(c.job_title || "")}" placeholder="Role / Job" title="Job Opening" />
+              <select class="csv-edit" data-idx="${idx}" data-field="current_stage" title="Stage">${stageOptions}</select>
+              <input type="number" min="0" max="365" class="csv-edit" data-idx="${idx}" data-field="notice_period_days" value="${c.notice_period_days ?? ""}" placeholder="Notice (days)" title="Notice Period (days)" />
+              <input type="text" class="csv-edit" data-idx="${idx}" data-field="location" value="${escapeHtml(c.location || "")}" placeholder="Location" title="Location" />
+              <input type="text" class="csv-edit csv-edit-wide" data-idx="${idx}" data-field="skills" value="${escapeHtml(c.skills || "")}" placeholder="Skills" title="Skills" />
+            </div>
+            <input type="text" class="csv-edit" data-idx="${idx}" data-field="notes" value="${escapeHtml(c.notes || "")}" placeholder="Recruiter notes" title="Notes" />
             ${warnHtml}
           </td>
           <td>${diffHtml}</td>
@@ -424,6 +470,7 @@ async function openCandidateDrawer(candId = null) {
     "cand-phone": "phone",
     "cand-stage": "current_stage",
     "cand-notice": "notice_period_days",
+    "cand-available": "available_from",
     "cand-location": "location",
     "cand-exp": "years_experience",
     "cand-skills": "skills",
@@ -454,6 +501,7 @@ async function openCandidateDrawer(candId = null) {
   $("cand-phone").value = c.phone || "";
   $("cand-stage").value = c.current_stage || "applied";
   $("cand-notice").value = c.notice_period_days !== null ? String(c.notice_period_days) : "";
+  $("cand-available").value = c.available_from || "";
   $("cand-location").value = c.location || "";
   $("cand-exp").value = c.years_experience !== null ? String(c.years_experience) : "";
   $("cand-skills").value = c.skills || "";
@@ -526,7 +574,7 @@ function appendChatMessage(roleType, content, meta = {}) {
       `;
     }
     div.innerHTML = `
-      <div class="msg-meta"><span>Copilot</span><span class="tag">${escapeHtml(meta.mode || "local-rag")}</span></div>
+      <div class="msg-meta"><span>Copilot</span><span class="tag">${escapeHtml(meta.mode || "rag")}</span></div>
       <div class="msg-body">${renderMarkdown(content)}</div>
       ${citationsHtml ? `<div class="citations-row">${citationsHtml}</div>` : ""}
       ${actionHtml}
@@ -619,7 +667,7 @@ document.addEventListener("DOMContentLoaded", async () => {
   });
 
   // Candidate Filters & View Switch
-  ["cand-search", "cand-job-filter", "cand-stage-filter", "cand-soon-filter"].forEach((id) => {
+  ["cand-search", "cand-job-filter", "cand-stage-filter", "cand-soon-filter", "cand-review-filter"].forEach((id) => {
     $(id).addEventListener("input", renderCandidates);
     $(id).addEventListener("change", renderCandidates);
   });
@@ -653,6 +701,7 @@ document.addEventListener("DOMContentLoaded", async () => {
       phone: $("cand-phone").value.trim() || null,
       current_stage: $("cand-stage").value,
       notice_period_days: $("cand-notice").value !== "" ? Number($("cand-notice").value) : null,
+      available_from: $("cand-available").value.trim() || null,
       location: $("cand-location").value.trim() || null,
       years_experience: $("cand-exp").value !== "" ? Number($("cand-exp").value) : null,
       skills: $("cand-skills").value.trim(),
@@ -829,8 +878,63 @@ document.addEventListener("DOMContentLoaded", async () => {
     }
   });
 
+  // Delegated inline editing in CSV Preview table before commit
+  document.body.addEventListener("input", (e) => {
+    if (!e.target.classList.contains("csv-edit") || !state.csvPreview) return;
+    const idx = Number(e.target.dataset.idx);
+    const field = e.target.dataset.field;
+    const row = state.csvPreview.rows[idx];
+    if (!row) return;
+
+    if (field === "notice_period_days") {
+      row.cleaned[field] = e.target.value.trim() === "" ? null : Number(e.target.value);
+    } else if (field === "email" || field === "phone" || field === "location") {
+      row.cleaned[field] = e.target.value.trim() || null;
+    } else {
+      row.cleaned[field] = e.target.value;
+    }
+
+    if (field === "full_name") {
+      const hasName = Boolean(e.target.value.trim());
+      const cb = document.querySelector(`.csv-row-check[data-idx="${idx}"]`);
+      const pill = document.querySelector(`.csv-status-pill[data-idx="${idx}"]`);
+      if (hasName && row.status === "invalid") {
+        row.status = "ready";
+        row.include = true;
+        if (cb) {
+          cb.disabled = false;
+          cb.checked = true;
+        }
+      } else if (!hasName && row.status === "ready") {
+        row.status = "invalid";
+        row.include = false;
+        if (cb) {
+          cb.disabled = true;
+          cb.checked = false;
+        }
+      }
+      if (pill) pill.textContent = row.status;
+      updateCsvSummaryBar();
+    }
+  });
+
   // Delegated clicks & stage changes
   document.body.addEventListener("change", async (e) => {
+    if (e.target.classList.contains("csv-row-check") && state.csvPreview) {
+      const idx = Number(e.target.dataset.idx);
+      if (state.csvPreview.rows[idx]) {
+        state.csvPreview.rows[idx].include = e.target.checked;
+      }
+      return;
+    }
+    if (e.target.classList.contains("csv-edit") && e.target.tagName === "SELECT" && state.csvPreview) {
+      const idx = Number(e.target.dataset.idx);
+      const field = e.target.dataset.field;
+      if (state.csvPreview.rows[idx]) {
+        state.csvPreview.rows[idx].cleaned[field] = e.target.value;
+      }
+      return;
+    }
     if (e.target.classList.contains("stage-select")) {
       const candId = e.target.dataset.candId;
       try {

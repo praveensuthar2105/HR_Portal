@@ -1,4 +1,4 @@
-"""Application configuration loaded from environment variables and optional .env file."""
+"""Application configuration loaded from environment variables and .env file."""
 
 from __future__ import annotations
 
@@ -6,24 +6,31 @@ import os
 from dataclasses import dataclass
 from pathlib import Path
 
+_BASE_DIR = Path(__file__).resolve().parent.parent
+_ENV_PATH = _BASE_DIR / ".env"
+_DOTENV_LOADED: dict[str, str] = {}
 
-def _load_dotenv(env_path: Path) -> None:
-    """Parse key=value pairs from .env without overriding already-set env vars."""
-    if not env_path.exists():
+
+def _refresh_dotenv() -> None:
+    """Load or refresh keys from .env without overriding explicit process/test env vars."""
+    if not _ENV_PATH.exists():
         return
-    for raw_line in env_path.read_text(encoding="utf-8").splitlines():
+    for raw_line in _ENV_PATH.read_text(encoding="utf-8").splitlines():
         line = raw_line.strip()
         if not line or line.startswith("#") or "=" not in line:
             continue
         key, _, value = line.partition("=")
         key = key.strip()
         value = value.strip().strip('"').strip("'")
-        if key and key not in os.environ:
+        if not key:
+            continue
+        # Only update os.environ if the key wasn't set externally (e.g. pytest monkeypatch or shell export).
+        if key not in os.environ or os.environ.get(key) == _DOTENV_LOADED.get(key):
             os.environ[key] = value
+            _DOTENV_LOADED[key] = value
 
 
-_BASE_DIR = Path(__file__).resolve().parent.parent
-_load_dotenv(_BASE_DIR / ".env")
+_refresh_dotenv()
 
 
 @dataclass(frozen=True)
@@ -50,7 +57,8 @@ class Settings:
 
 
 def get_settings() -> Settings:
-    """Return current settings from environment (supports test-time env overrides)."""
+    """Return current settings from environment (refreshing .env edits automatically)."""
+    _refresh_dotenv()
     return Settings(
         database_path=os.getenv("DATABASE_PATH", str(_BASE_DIR / "hr_portal.db")),
         llm_provider=os.getenv("LLM_PROVIDER", "none").strip().lower(),

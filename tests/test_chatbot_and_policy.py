@@ -1,14 +1,15 @@
-"""Tests for pre-seeded Word policy RAG embeddings, document upload, grounded answers & 'I don't know'."""
+"""Tests for Word policy RAG embeddings, API-key fallback, grounded LLM answers & 'I don't know'."""
 
 from __future__ import annotations
 
 import io
 from docx import Document
 
+from app import chatbot, rag
 from tests.conftest import auth_headers
 
 
-def test_preseeded_word_policy_embeddings_exist_on_startup(client):
+def test_preseeded_word_policy_chunks_exist_on_startup(client):
     headers = auth_headers(client, "hr@portal.local", "hr1234")
     policies = client.get("/api/policies", headers=headers).json()
     assert len(policies) == 1
@@ -21,10 +22,65 @@ def test_preseeded_word_policy_embeddings_exist_on_startup(client):
     assert any("join soon" in c["content"].lower() for c in chunks)
 
 
-def test_chatbot_answers_who_can_join_soon_from_live_data_and_word_policy(client):
+def test_chatbot_without_api_key_prompts_to_add_api_key(client):
     headers = auth_headers(client, "hr@portal.local", "hr1234")
+    resp = client.post("/api/chat", headers=headers, json={"message": "Who can join soon?"})
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["mode"] == "api-key-required"
+    assert "api key" in data["answer"].lower()
+    assert ".env" in data["answer"]
+    assert data["citations"] == []
 
-    # Add two candidates directly: one immediate (0d), one slow (60d)
+
+def test_chatbot_llm_error_prompts_to_update_api_key(client, monkeypatch):
+    headers = auth_headers(client, "hr@portal.local", "hr1234")
+    monkeypatch.setenv("LLM_PROVIDER", "gemini")
+    monkeypatch.setenv("LLM_API_KEY", "test-key")
+    monkeypatch.setattr(rag, "_embed_external", lambda texts, _s: [[1.0, 0.0] for _ in texts])
+    monkeypatch.setattr(chatbot, "_call_external_llm", lambda *_a, **_kw: (None, "gemini HTTP 429"))
+
+    resp = client.post("/api/chat", headers=headers, json={"message": "Who can join soon?"})
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["mode"] == "llm-error"
+    assert "429" in data["answer"]
+    assert "api_key" in data["answer"].lower() or "api key" in data["answer"].lower()
+
+
+def test_rag_with_configured_llm_returns_grounded_citations_and_admits_unknown(client, monkeypatch):
+    headers = auth_headers(client, "hr@portal.local", "hr1234")
+    monkeypatch.setenv("LLM_PROVIDER", "openai")
+    monkeypatch.setenv("LLM_API_KEY", "sk-test")
+
+    # Mock dense embeddings so upload & query use deterministic vectors
+    def fake_embed(texts, _settings):
+        vecs = []
+        for t in texts:
+            low = t.lower()
+            if "relocation" in low or "stipend" in low:
+                vecs.append([0.0, 1.0])
+            else:
+                vecs.append([1.0, 0.0])
+        return vecs
+
+    monkeypatch.setattr(rag, "_embed_external", fake_embed)
+
+    # Re-embed preseeded doc and upload a custom Word .docx policy
+    doc = Document()
+    doc.add_heading("Relocation Stipend Addendum", level=1)
+    doc.add_paragraph("Approved engineering hires relocating more than 100 km receive a $3,500 relocation stipend.")
+    buf = io.BytesIO()
+    doc.save(buf)
+    buf.seek(0)
+    up_resp = client.post(
+        "/api/policies/upload",
+        headers=headers,
+        files={"file": ("relocation_policy.docx", buf.getvalue(), "application/vnd.openxmlformats-officedocument.wordprocessingml.document")},
+    )
+    assert up_resp.status_code == 201
+    assert up_resp.json()["embedding_backend"] == "openai-embeddings"
+
     client.post(
         "/api/candidates",
         headers=headers,
@@ -33,90 +89,29 @@ def test_chatbot_answers_who_can_join_soon_from_live_data_and_word_policy(client
             "email": "aarav@example.com",
             "current_stage": "screening",
             "notice_period_days": 0,
-            "skills": "Python, FastAPI",
-        },
-    )
-    client.post(
-        "/api/candidates",
-        headers=headers,
-        json={
-            "full_name": "Rohan Verma",
-            "email": "rohan@example.com",
-            "current_stage": "applied",
-            "notice_period_days": 60,
-            "skills": "Java",
         },
     )
 
-    resp = client.post("/api/chat", headers=headers, json={"message": "Who can join soon?"})
-    assert resp.status_code == 200
-    data = resp.json()
-    assert "Aarav Patel" in data["answer"]
-    assert "Rohan Verma" not in data["answer"]
-    assert data["mode"] == "local-rag"
+    def fake_llm(_settings, query, _cands, _jobs, chunks):
+        if "ceo" in query.lower():
+            return "I do not know based on the current recruiting database and uploaded policy documents.", None
+        if "relocation" in query.lower():
+            return f"Approved hires receive a $3,500 stipend per {chunks[0]['filename']} {chunks[0]['section_ref']}.", None
+        return "Aarav Patel [Candidate #1] can join immediately (0 days).", None
 
-    # Explicit day threshold query: "write all candidate who can join in 5 days"
-    client.post(
-        "/api/candidates",
-        headers=headers,
-        json={
-            "full_name": "Priya Sharma",
-            "email": "priya@example.com",
-            "current_stage": "interview",
-            "notice_period_days": 14,
-        },
-    )
-    five_day = client.post("/api/chat", headers=headers, json={"message": "write all candidate who can join in 5 days"}).json()
-    assert "Aarav Patel" in five_day["answer"]
-    assert "Priya Sharma" not in five_day["answer"]
-    assert "within 5 days" in five_day["answer"].replace("**", "")
+    monkeypatch.setattr(chatbot, "_call_external_llm", fake_llm)
 
-    citation_labels = [c["label"] for c in data["citations"]]
-    assert any("Candidate #1: Aarav Patel" in lbl for lbl in citation_labels)
-    assert any("hiring_policy.docx" in lbl for lbl in citation_labels)
+    # 1. Grounded candidate query
+    c_resp = client.post("/api/chat", headers=headers, json={"message": "Who can join soon?"}).json()
+    assert c_resp["mode"] == "rag+openai"
+    assert any("Aarav Patel" in c["label"] for c in c_resp["citations"])
 
+    # 2. Grounded Word .docx RAG query
+    r_resp = client.post("/api/chat", headers=headers, json={"message": "What is the relocation stipend?"}).json()
+    assert "$3,500" in r_resp["answer"]
+    assert any("relocation_policy.docx" in c["label"] for c in r_resp["citations"])
 
-def test_chatbot_admits_when_it_does_not_know(client):
-    headers = auth_headers(client, "hr@portal.local", "hr1234")
-    resp = client.post("/api/chat", headers=headers, json={"message": "What is the CEO's salary and Wi-Fi password?"})
-    assert resp.status_code == 200
-    data = resp.json()
-    assert "don't know" in data["answer"].lower() or "do not know" in data["answer"].lower()
-    assert data["citations"] == []
-
-
-def test_upload_custom_word_docx_policy_in_ui_and_query_rag(client):
-    headers = auth_headers(client, "hr@portal.local", "hr1234")
-
-    doc = Document()
-    doc.add_heading("Relocation Stipend Addendum", level=1)
-    doc.add_paragraph("Approved engineering hires relocating more than 100 km receive a $3,500 relocation stipend.")
-    buf = io.BytesIO()
-    doc.save(buf)
-    buf.seek(0)
-
-    up_resp = client.post(
-        "/api/policies/upload",
-        headers=headers,
-        files={"file": ("relocation_policy.docx", buf.getvalue(), "application/vnd.openxmlformats-officedocument.wordprocessingml.document")},
-    )
-    assert up_resp.status_code == 201
-
-    chat_resp = client.post("/api/chat", headers=headers, json={"message": "What is the relocation stipend?"})
-    assert chat_resp.status_code == 200
-    data = chat_resp.json()
-    assert "$3,500" in data["answer"]
-    assert any("relocation_policy.docx" in c["label"] for c in data["citations"])
-
-
-def test_policy_questions_route_to_rag_chunks_not_candidate_summary(client):
-    headers = auth_headers(client, "hr@portal.local", "hr1234")
-
-    fast_track = client.post("/api/chat", headers=headers, json={"message": "What is our fast-track joining policy?"}).json()
-    assert "48 hours" in fast_track["answer"] or "Fast-Track" in fast_track["answer"]
-    assert "Employee referrals" not in fast_track["answer"]
-    assert any("hiring_policy.docx" in c["label"] for c in fast_track["citations"])
-
-    referral = client.post("/api/chat", headers=headers, json={"message": "What is the referral policy?"}).json()
-    assert "2 business days" in referral["answer"] or "referrals" in referral["answer"].lower()
-    assert any("hiring_policy.docx" in c["label"] for c in referral["citations"])
+    # 3. Unknown question returns zero citations
+    u_resp = client.post("/api/chat", headers=headers, json={"message": "What is the CEO salary?"}).json()
+    assert "do not know" in u_resp["answer"].lower()
+    assert u_resp["citations"] == []

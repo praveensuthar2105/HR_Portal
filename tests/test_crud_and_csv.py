@@ -93,10 +93,15 @@ def test_messy_csv_preview_and_commit_cleans_on_purpose(client):
     # Row 6: "60 days" must parse as 60, NOT 0 ("0 day" substring bug regression check)
     assert rows_by_row_num[6]["cleaned"]["notice_period_days"] == 60
 
-    # Row 12: missing candidate name
+    # Row 12: missing candidate name -> HR can fill it in before commit
     assert rows_by_row_num[12]["status"] == "invalid"
+    rows_by_row_num[12]["cleaned"]["full_name"] = "Maya Lin"
+    rows_by_row_num[12]["include"] = True
 
-    # Commit ready rows and auto-create missing jobs
+    # HR can also fix Kabir's malformed email in preview before commit
+    rows_by_row_num[8]["cleaned"]["email"] = "kabir.preimport@gmail.com"
+
+    # Commit ready rows (including edited Row 12) and auto-create missing jobs
     ready_rows = [r for r in report["rows"] if r["include"]]
     commit_resp = client.post(
         "/api/csv/commit",
@@ -110,3 +115,23 @@ def test_messy_csv_preview_and_commit_cleans_on_purpose(client):
 
     cands = client.get("/api/candidates", headers=headers).json()
     assert len(cands) == len(ready_rows)
+    assert any(c["full_name"] == "Maya Lin" for c in cands)
+    kabir_pre = next(c for c in cands if c["full_name"] == "Kabir Singh")
+    assert kabir_pre["email"] == "kabir.preimport@gmail.com"
+
+    # HR can also fix candidate info after CSV upload via Check / Edit drawer
+    fix_resp = client.patch(
+        f"/api/candidates/{kabir_pre['id']}",
+        headers=headers,
+        json={
+            "email": "kabir.singh@gmail.com",
+            "phone": "+918800112233",
+            "notice_period_days": 20,
+            "available_from": "2026-12-25",
+        },
+    )
+    assert fix_resp.status_code == 200
+    fixed = fix_resp.json()
+    assert fixed["email"] == "kabir.singh@gmail.com"
+    assert fixed["notice_period_days"] == 20
+    assert fixed["available_from"] == "2026-12-25"

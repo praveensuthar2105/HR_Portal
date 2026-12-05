@@ -261,21 +261,155 @@ def _try_detect_mutation(
                 proposed_action=proposed,
             )
 
+    # 5) Fix/update candidate contact, skills, location, or name fields after CSV import
+    field_patterns = [
+        ("email", r"\b(?:update|fix|set|change)\b.+?\bemail\s*(?:to|:|=)\s*([^\s,;]+)", lambda v: v.strip().lower()),
+        ("phone", r"\b(?:update|fix|set|change)\b.+?\b(?:phone|mobile)\s*(?:to|:|=)\s*([+\d][\d\s\-()]{5,})", lambda v: v.strip()),
+        ("location", r"\b(?:update|fix|set|change)\b.+?\b(?:location|city)\s*(?:to|:|=)\s*(.+?)$", lambda v: v.strip()),
+        ("skills", r"\b(?:update|fix|set|change)\b.+?\bskills\s*(?:to|:|=)\s*(.+?)$", lambda v: v.strip()),
+        ("full_name", r"\b(?:rename|fix name|update name|change name)\b.+?\b(?:to|:|=)\s*(.+?)$", lambda v: v.strip()),
+    ]
+    for field_name, pattern, normalizer in field_patterns:
+        f_match = re.search(pattern, message.strip(), re.IGNORECASE)
+        if f_match:
+            cand = _find_candidate_in_text(message, candidates)
+            new_val = normalizer(f_match.group(1))
+            if cand and new_val:
+                proposed, denial = actions.propose_action(
+                    conn,
+                    role=role,
+                    action_type="update",
+                    target_type="candidate",
+                    target_id=cand["id"],
+                    updates={field_name: new_val},
+                    summary=f"Update {cand['full_name']} {field_name} to '{new_val}'",
+                )
+                if denial:
+                    return ChatResponse(
+                        answer=f"Permission denied: {denial}",
+                        mode="safe-action-guard",
+                        citations=[Citation(kind="candidate", id=str(cand["id"]), label=f"Candidate #{cand['id']}: {cand['full_name']}")],
+                        permission_denied=True,
+                    )
+                return ChatResponse(
+                    answer=f"I prepared an update to **{cand['full_name']}**'s `{field_name}` (`{new_val}`). Review the diff below and click **Approve & Apply** to save it.",
+                    mode="safe-action-proposal",
+                    citations=[Citation(kind="candidate", id=str(cand["id"]), label=f"Candidate #{cand['id']}: {cand['full_name']}")],
+                    proposed_action=proposed,
+                )
+
     return None
 
 
-def _extract_joining_threshold_from_rag(chunks: list[dict[str, Any]]) -> int:
-    """Read notice-period threshold from retrieved policy chunks (default 30 days)."""
+def _build_citations_from_answer(
+    answer: str,
+    candidates: list[dict[str, Any]],
+    jobs: list[dict[str, Any]],
+    chunks: list[dict[str, Any]],
+) -> list[Citation]:
+    """Extract clickable source citations for live records and retrieved RAG policy chunks."""
+    citations: list[Citation] = []
+    lowered = answer.lower()
+
+    for c in candidates:
+        if f"candidate #{c['id']}" in lowered or c["full_name"].lower() in lowered:
+            notice = (
+                "Immediate (0 days)"
+                if c["notice_period_days"] == 0
+                else (f"{c['notice_period_days']} days" if c["notice_period_days"] is not None else "TBD")
+            )
+            citations.append(
+                Citation(
+                    kind="candidate",
+                    id=str(c["id"]),
+                    label=f"Candidate #{c['id']}: {c['full_name']}",
+                    detail=f"Stage: {c['current_stage']} | Notice: {notice}",
+                )
+            )
+
+    for j in jobs:
+        if f"job #{j['id']}" in lowered or j["title"].lower() in lowered:
+            citations.append(
+                Citation(
+                    kind="job",
+                    id=str(j["id"]),
+                    label=f"Job #{j['id']}: {j['title']}",
+                    detail=f"{j['status']} • {j['candidate_count']} candidate(s)",
+                )
+            )
+
     for ch in chunks:
-        text = ch["content"].lower()
-        if "join soon" in text or "notice" in text or "fast-track" in text or "immediate" in text:
-            m = re.search(r"(\d+)\s*days?", text)
-            if m and ("soon" in text or "30" in text or "15" in text):
-                # Prefer "30 days" if explicitly mentioned as "join soon" threshold
-                soon_m = re.search(r"(?:join soon|short notice|within)\D{0,20}(\d+)\s*days?", text)
-                if soon_m:
-                    return int(soon_m.group(1))
-    return 30
+        if ch["section_ref"] in answer or ch["filename"].lower() in lowered:
+            citations.append(
+                Citation(
+                    kind="policy",
+                    id=f"{ch['document_id']}:{ch['section_ref']}",
+                    label=f"Policy: {ch['filename']} {ch['section_ref']}",
+                    detail=f"{ch['heading']} — {ch['content'][:160]}",
+                    score=ch["score"],
+                )
+            )
+    return citations
+
+
+def handle_chat(conn: sqlite3.Connection, message: str, role: str) -> ChatResponse:
+    """Main chatbot entry point: Safe Actions first, then external-LLM RAG (or API-key fallback)."""
+    candidates = _fetch_live_candidates(conn)
+    jobs = _fetch_live_jobs(conn)
+
+    # 1. Intercept mutation requests first -> create Safe Action card (never writes DB directly).
+    mutation_response = _try_detect_mutation(conn, message, role, candidates, jobs)
+    if mutation_response is not None:
+        return mutation_response
+
+    # 2. Require a configured LLM API key/provider before answering Q&A.
+    settings = get_settings()
+    if not settings.has_external_llm:
+        return ChatResponse(
+            answer=(
+                "AI Copilot requires an API key. Please add `LLM_PROVIDER` (`gemini`, `openai`, or `ollama`) "
+                "and `LLM_API_KEY` in `.env` and restart the server."
+            ),
+            mode="api-key-required",
+            citations=[],
+            retrieved_chunks=[],
+        )
+
+    # 3. Retrieve relevant policy chunks via vector RAG + call external LLM
+    chunks = rag.retrieve_chunks(conn, message, top_k=settings.rag_top_k, min_score=settings.rag_min_score)
+    llm_answer, llm_error = _call_external_llm(settings, message, candidates, jobs, chunks)
+
+    if not llm_answer:
+        return ChatResponse(
+            answer=(
+                f"Could not generate an answer from `{settings.llm_provider}` ({llm_error}). "
+                "Please add or update a valid `LLM_API_KEY` (with active quota) in `.env` and restart the server."
+            ),
+            mode="llm-error",
+            citations=[],
+            retrieved_chunks=[],
+        )
+
+    admitted_unknown = any(
+        phrase in llm_answer.lower()
+        for phrase in ("do not know", "don't know", "not mentioned", "not in the", "no information")
+    )
+    citations = [] if admitted_unknown else _build_citations_from_answer(llm_answer, candidates, jobs, chunks)
+    return ChatResponse(
+        answer=llm_answer,
+        mode=f"rag+{settings.llm_provider}",
+        citations=citations,
+        retrieved_chunks=[
+            {
+                "filename": ch["filename"],
+                "section_ref": ch["section_ref"],
+                "heading": ch["heading"],
+                "score": ch["score"],
+                "snippet": ch["content"][:200],
+            }
+            for ch in chunks
+        ],
+    )
 
 
 def _call_external_llm(
@@ -384,225 +518,3 @@ def _call_external_llm(
     except Exception as exc:
         return None, f"{provider} {type(exc).__name__}"
     return None, None
-
-
-def _compose_local_rag_answer(
-    query: str,
-    candidates: list[dict[str, Any]],
-    jobs: list[dict[str, Any]],
-    chunks: list[dict[str, Any]],
-) -> tuple[str, list[Citation]]:
-    """Deterministic grounded answer builder combining live DB queries and RAG chunks."""
-    lowered = query.lower()
-    citations: list[Citation] = []
-
-    def add_policy_citations() -> None:
-        for ch in chunks:
-            citations.append(
-                Citation(
-                    kind="policy",
-                    id=f"{ch['document_id']}:{ch['section_ref']}",
-                    label=f"Policy: {ch['filename']} {ch['section_ref']}",
-                    detail=f"{ch['heading']} — {ch['content'][:160]}",
-                    score=ch["score"],
-                )
-            )
-
-    is_policy_question = any(kw in lowered for kw in ("policy", "rule", "rules", "buyout", "policy?", "guideline"))
-
-    # Query type A: Candidate availability / joining within N days / "Who can join soon?"
-    asks_about_people = any(w in lowered for w in ("who", "candidate", "candidates", "list", "anyone", "show", "write", "find", "which"))
-    explicit_days_match = re.search(r"(?:in|within|under|<=|<|less than)?\s*(\d+)\s*(day|days|d|week|weeks|w|month|months)\b", lowered)
-    asks_joining_time = any(kw in lowered for kw in ("join soon", "immediate", "asap", "earliest", "available soon")) or (
-        any(kw in lowered for kw in ("join", "joining", "available", "notice", "start"))
-        and (asks_about_people or explicit_days_match is not None)
-    )
-    if not is_policy_question and asks_joining_time:
-        if explicit_days_match:
-            num = int(explicit_days_match.group(1))
-            unit = explicit_days_match.group(2)
-            threshold = num * 7 if unit.startswith("w") else (num * 30 if unit.startswith("m") else num)
-        elif any(kw in lowered for kw in ("immediate", "immediately", "asap")):
-            threshold = 0
-        else:
-            threshold = _extract_joining_threshold_from_rag(chunks)
-        eligible = [
-            c
-            for c in candidates
-            if c["notice_period_days"] is not None
-            and c["notice_period_days"] <= threshold
-            and c["current_stage"] != "rejected"
-        ]
-        add_policy_citations()
-        if not eligible:
-            if chunks:
-                top = chunks[0]
-                return (
-                    f"No active candidates in the live database can join within **{threshold} days** "
-                    f"(checked against live pipeline data and **{top['filename']} {top['section_ref']}**).",
-                    citations,
-                )
-            return (
-                f"No active candidates in the live database currently have a recorded notice period <= {threshold} days.",
-                citations,
-            )
-
-        lines = [
-            f"Found **{len(eligible)} active candidate(s)** able to join within **{threshold} days** (per live pipeline data"
-            + (f" and {chunks[0]['filename']} {chunks[0]['section_ref']}):" if chunks else "):")
-        ]
-        for c in eligible:
-            notice_label = "Immediate (0 days)" if c["notice_period_days"] == 0 else f"{c['notice_period_days']} days"
-            role_label = c.get("job_title") or "Unassigned"
-            lines.append(
-                f"- **{c['full_name']}** (`{c['current_stage']}`, {role_label}) — **{notice_label}** [Candidate #{c['id']}]"
-            )
-            citations.append(
-                Citation(
-                    kind="candidate",
-                    id=str(c["id"]),
-                    label=f"Candidate #{c['id']}: {c['full_name']}",
-                    detail=f"Stage: {c['current_stage']} | Notice: {notice_label}",
-                )
-            )
-        return "\n".join(lines), citations
-
-    # Query type B: Pipeline summary / jobs / stage counts
-    if not is_policy_question and any(kw in lowered for kw in ("pipeline", "summary", "how many", "open jobs", "open roles")):
-        open_jobs = [j for j in jobs if j["status"] == "open"]
-        by_stage: dict[str, int] = {}
-        for c in candidates:
-            by_stage[c["current_stage"]] = by_stage.get(c["current_stage"], 0) + 1
-        stage_str = ", ".join(f"{s}: {by_stage.get(s, 0)}" for s in HIRING_STAGES if by_stage.get(s, 0) > 0) or "no candidates yet"
-        for j in open_jobs:
-            citations.append(
-                Citation(
-                    kind="job",
-                    id=str(j["id"]),
-                    label=f"Job #{j['id']}: {j['title']}",
-                    detail=f"{j['status']} • {j['candidate_count']} candidate(s)",
-                )
-            )
-        add_policy_citations()
-        return (
-            f"**Live Pipeline Summary**: {len(candidates)} total candidate(s) ({stage_str}) across {len(open_jobs)} open job(s): "
-            + (", ".join(f"{j['title']} ({j['candidate_count']})" for j in open_jobs) or "none"),
-            citations,
-        )
-
-    # Query type C: Candidate-specific or skill/stage lookup
-    matched_cand = _find_candidate_in_text(query, candidates)
-    if matched_cand:
-        notice = (
-            f"{matched_cand['notice_period_days']} days"
-            if matched_cand["notice_period_days"] is not None
-            else "Unknown"
-        )
-        citations.append(
-            Citation(
-                kind="candidate",
-                id=str(matched_cand["id"]),
-                label=f"Candidate #{matched_cand['id']}: {matched_cand['full_name']}",
-                detail=f"{matched_cand['current_stage']} | Notice: {notice}",
-            )
-        )
-        add_policy_citations()
-        return (
-            f"**{matched_cand['full_name']}** (`Candidate #{matched_cand['id']}`) is in stage **{matched_cand['current_stage']}** "
-            f"for **{matched_cand.get('job_title') or 'Unassigned'}** | Notice: **{notice}** | "
-            f"Skills: {matched_cand['skills'] or 'N/A'} | Notes: {matched_cand['notes'] or 'None'}.",
-            citations,
-        )
-
-    # Skill / stage filter match across candidates
-    q_tokens = set(rag.tokenize(query))
-    skill_or_stage_matches = [
-        c
-        for c in candidates
-        if q_tokens.intersection(rag.tokenize(f"{c['skills']} {c['current_stage']} {c.get('job_title') or ''}"))
-        and len(q_tokens.intersection(rag.tokenize(f"{c['skills']} {c['current_stage']} {c.get('job_title') or ''}"))) >= 1
-        and any(tok in f"{c['skills']} {c['current_stage']} {c.get('job_title') or ''}".lower() for tok in q_tokens)
-    ]
-    if skill_or_stage_matches and any(w in lowered for w in ("who", "which", "find", "list", "candidates", "skills", "stage")):
-        lines = [f"Found **{len(skill_or_stage_matches)} matching candidate(s)** from live records:"]
-        for c in skill_or_stage_matches[:8]:
-            lines.append(f"- **{c['full_name']}** (`{c['current_stage']}`, skills: {c['skills'] or 'N/A'}) [Candidate #{c['id']}]")
-            citations.append(
-                Citation(kind="candidate", id=str(c["id"]), label=f"Candidate #{c['id']}: {c['full_name']}")
-            )
-        add_policy_citations()
-        return "\n".join(lines), citations
-
-    # Query type D: Policy RAG Q&A
-    if chunks:
-        add_policy_citations()
-        top = chunks[0]
-        bullets = "\n".join(
-            f"- **{ch['filename']} {ch['section_ref']} ({ch['heading']})** *(RAG score {ch['score']})*: {ch['content']}"
-            for ch in chunks[:2]
-        )
-        return f"Based on the uploaded policy document(s):\n{bullets}", citations
-
-    # Honest Uncertainty Fallback — admit when we don't know and return zero fake citations!
-    return (
-        "I don't know — that information is not in the live candidate/job database or any uploaded policy document. "
-        "Try uploading a relevant policy document (`.docx`, `.pdf`, `.md`, `.txt`) or asking about current candidates, jobs, or hiring policy rules.",
-        [],
-    )
-
-
-def handle_chat(conn: sqlite3.Connection, message: str, role: str) -> ChatResponse:
-    """Main chatbot entry point: Safe Actions first, then Hybrid RAG + Live SQLite answer."""
-    candidates = _fetch_live_candidates(conn)
-    jobs = _fetch_live_jobs(conn)
-
-    # 1. Check if the user is requesting a mutation -> Safe Action proposal or RBAC refusal
-    mutation_response = _try_detect_mutation(conn, message, role, candidates, jobs)
-    if mutation_response is not None:
-        return mutation_response
-
-    # 2. Retrieve relevant policy chunks via Hybrid RAG
-    settings = get_settings()
-    chunks = rag.retrieve_chunks(conn, message, top_k=settings.rag_top_k, min_score=settings.rag_min_score)
-
-    # 3. Try External LLM if configured; otherwise compose deterministic grounded RAG answer
-    local_answer, citations = _compose_local_rag_answer(message, candidates, jobs, chunks)
-    llm_answer, llm_error = _call_external_llm(settings, message, candidates, jobs, chunks)
-
-    if llm_answer:
-        # Ensure citations are still surfaced alongside LLM output unless LLM itself admitted uncertainty
-        admitted_unknown = any(
-            phrase in llm_answer.lower()
-            for phrase in ("do not know", "don't know", "not mentioned", "not in the", "no information")
-        )
-        return ChatResponse(
-            answer=llm_answer,
-            mode=f"rag+{settings.llm_provider}",
-            citations=[] if admitted_unknown and not chunks else citations,
-            retrieved_chunks=[
-                {
-                    "filename": ch["filename"],
-                    "section_ref": ch["section_ref"],
-                    "heading": ch["heading"],
-                    "score": ch["score"],
-                    "snippet": ch["content"][:200],
-                }
-                for ch in chunks
-            ],
-        )
-
-    return ChatResponse(
-        answer=local_answer,
-        mode=f"local-rag ({llm_error})" if llm_error else "local-rag",
-        citations=citations,
-        retrieved_chunks=[
-            {
-                "filename": ch["filename"],
-                "section_ref": ch["section_ref"],
-                "heading": ch["heading"],
-                "score": ch["score"],
-                "snippet": ch["content"][:200],
-            }
-            for ch in chunks
-        ],
-    )

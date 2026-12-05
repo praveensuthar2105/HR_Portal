@@ -167,6 +167,8 @@ def _clean_notice_days(raw: str) -> tuple[int | None, list[dict[str, str]], list
             diffs.append({"field": "notice_period_days", "raw": raw, "cleaned": "null", "reason": "Unknown availability"})
         return None, diffs, warnings
 
+    # Parse explicit "immediate/asap" first; numeric "0 days" falls through to the regex below
+    # so values like "60 days" are never mismatched by a substring check.
     if any(k in text for k in ("immediate", "asap", "right away", "available now")):
         days = 0
     else:

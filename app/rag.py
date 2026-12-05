@@ -69,6 +69,7 @@ def extract_text_from_file(filename: str, raw_bytes: bytes) -> tuple[str, str]:
     if ext == ".docx":
         doc = Document(io.BytesIO(raw_bytes))
         lines: list[str] = []
+        # Walk body elements in document order so tables stay inside their parent section.
         for child in doc.element.body.iterchildren():
             if isinstance(child, CT_P):
                 para = Paragraph(child, doc)
@@ -230,57 +231,12 @@ def _embed_external(texts: list[str], settings: Settings) -> list[list[float]] |
     return None
 
 
-def _compute_idf(docs_tokens: list[list[str]]) -> dict[str, float]:
-    n_docs = max(len(docs_tokens), 1)
-    df: Counter[str] = Counter()
-    for toks in docs_tokens:
-        df.update(set(toks))
-    return {term: math.log((n_docs + 1) / (freq + 1)) + 1.0 for term, freq in df.items()}
-
-
-def _build_sparse_vector(tokens: list[str], idf: dict[str, float]) -> dict[str, float]:
-    terms = tokens + _char_trigrams(tokens)
-    tf = Counter(terms)
-    vec: dict[str, float] = {}
-    for term, count in tf.items():
-        weight = (1.0 + math.log(count)) * idf.get(term, 1.0)
-        vec[term] = weight
-    norm = math.sqrt(sum(v * v for v in vec.values())) or 1.0
-    return {k: round(v / norm, 6) for k, v in vec.items()}
-
-
-def _reindex_local_tfidf(conn: sqlite3.Connection) -> None:
-    """Recompute L2-normalized TF-IDF sparse vectors for all local-tfidf policy chunks."""
-    rows = conn.execute(
-        """
-        SELECT pc.id, pc.heading, pc.content
-        FROM policy_chunks pc
-        JOIN policy_documents pd ON pd.id = pc.document_id
-        WHERE pd.embedding_backend = 'local-tfidf'
-        """
-    ).fetchall()
-    if not rows:
-        return
-    docs_terms = [
-        tokenize(f"{r['heading']} {r['content']}") + _char_trigrams(tokenize(f"{r['heading']} {r['content']}"))
-        for r in rows
-    ]
-    idf = _compute_idf(docs_terms)
-    for r in rows:
-        toks = tokenize(f"{r['heading']} {r['content']}")
-        vec = _build_sparse_vector(toks, idf)
-        conn.execute(
-            "UPDATE policy_chunks SET embedding_json = ? WHERE id = ?",
-            (json.dumps(vec), r["id"]),
-        )
-
-
 def ingest_policy_document(
     conn: sqlite3.Connection,
     filename: str,
     raw_bytes: bytes,
 ) -> dict[str, Any]:
-    """Extract, chunk, embed, and store a policy document in SQLite for RAG retrieval."""
+    """Extract, chunk, embed (when API key is set), and store a policy document in SQLite."""
     text, content_type = extract_text_from_file(filename, raw_bytes)
     chunks = chunk_document(text)
     if not chunks:
@@ -289,7 +245,7 @@ def ingest_policy_document(
     settings = get_settings()
     chunk_texts = [f"{c['heading']}\n{c['content']}" for c in chunks]
     dense_vectors = _embed_external(chunk_texts, settings)
-    backend = f"{settings.llm_provider}-embeddings" if dense_vectors else "local-tfidf"
+    backend = f"{settings.llm_provider}-embeddings" if dense_vectors else "api-key-required"
 
     now = utc_now()
     cur = conn.execute(
@@ -302,7 +258,7 @@ def ingest_policy_document(
     doc_id = cur.lastrowid
 
     for idx, ch in enumerate(chunks):
-        vec_json = json.dumps(dense_vectors[idx]) if dense_vectors else "{}"
+        vec_json = json.dumps(dense_vectors[idx]) if dense_vectors else "[]"
         conn.execute(
             """
             INSERT INTO policy_chunks (document_id, chunk_index, section_ref, heading, content, token_count, embedding_json)
@@ -319,20 +275,46 @@ def ingest_policy_document(
             ),
         )
 
-    if backend == "local-tfidf":
-        _reindex_local_tfidf(conn)
-
     conn.commit()
     row = conn.execute("SELECT * FROM policy_documents WHERE id = ?", (doc_id,)).fetchone()
     return dict(row)
 
 
+def reembed_pending_policies(conn: sqlite3.Connection) -> None:
+    """Embed any stored policy chunks lacking external embeddings when an API provider is active."""
+    settings = get_settings()
+    if not settings.has_external_llm:
+        return
+    docs = conn.execute(
+        "SELECT id FROM policy_documents WHERE embedding_backend IN ('api-key-required', 'local-tfidf')"
+    ).fetchall()
+    for doc in docs:
+        chunks = conn.execute(
+            "SELECT id, heading, content FROM policy_chunks WHERE document_id = ? ORDER BY chunk_index ASC",
+            (doc["id"],),
+        ).fetchall()
+        if not chunks:
+            continue
+        vectors = _embed_external([f"{c['heading']}\n{c['content']}" for c in chunks], settings)
+        if not vectors:
+            continue
+        for c, vec in zip(chunks, vectors):
+            conn.execute(
+                "UPDATE policy_chunks SET embedding_json = ? WHERE id = ?",
+                (json.dumps(vec), c["id"]),
+            )
+        conn.execute(
+            "UPDATE policy_documents SET embedding_backend = ? WHERE id = ?",
+            (f"{settings.llm_provider}-embeddings", doc["id"]),
+        )
+    conn.commit()
+
+
 def delete_policy_document(conn: sqlite3.Connection, doc_id: int) -> bool:
-    """Remove a policy document and reindex remaining local-tfidf vectors."""
+    """Remove a policy document from SQLite."""
     cur = conn.execute("DELETE FROM policy_documents WHERE id = ?", (doc_id,))
     if cur.rowcount == 0:
         return False
-    _reindex_local_tfidf(conn)
     conn.commit()
     return True
 
@@ -348,12 +330,6 @@ def _cosine_dense(a: list[float], b: list[float]) -> float:
     return max(0.0, dot / (na * nb))
 
 
-def _cosine_sparse(a: dict[str, float], b: dict[str, float]) -> float:
-    if not a or not b:
-        return 0.0
-    return max(0.0, sum(val * b.get(term, 0.0) for term, val in a.items()))
-
-
 def retrieve_chunks(
     conn: sqlite3.Connection,
     query: str,
@@ -361,8 +337,11 @@ def retrieve_chunks(
     top_k: int | None = None,
     min_score: float | None = None,
 ) -> list[dict[str, Any]]:
-    """Hybrid Vector Cosine + BM25 Reciprocal Rank Fusion retrieval over SQLite policy chunks."""
+    """Dense vector cosine similarity retrieval over SQLite policy chunks using configured embeddings."""
     settings = get_settings()
+    if not settings.has_external_llm:
+        return []
+
     k = top_k if top_k is not None else settings.rag_top_k
     threshold = min_score if min_score is not None else settings.rag_min_score
 
@@ -377,106 +356,35 @@ def retrieve_chunks(
     if not rows:
         return []
 
-    query_tokens = tokenize(query)
-    if not query_tokens:
+    ext = _embed_external([query], settings)
+    if not ext:
         return []
-
-    # Prepare local TF-IDF query vector for sparse chunks
-    corpus_terms = [
-        tokenize(f"{r['heading']} {r['content']}") + _char_trigrams(tokenize(f"{r['heading']} {r['content']}"))
-        for r in rows
-    ]
-    idf = _compute_idf(corpus_terms)
-    query_sparse = _build_sparse_vector(query_tokens, idf)
-
-    # Optionally compute dense query vector if any stored chunk uses external embeddings
-    uses_external = any(r["embedding_backend"] != "local-tfidf" for r in rows)
-    query_dense: list[float] | None = None
-    if uses_external:
-        ext = _embed_external([query], settings)
-        if ext:
-            query_dense = ext[0]
-
-    # BM25 parameters
-    n_docs = len(rows)
-    avg_len = sum(max(len(t), 1) for t in corpus_terms) / max(n_docs, 1)
-    k1 = 1.5
-    b = 0.75
-    q_set = set(query_tokens)
-
-    scored: list[dict[str, Any]] = []
-    for idx, r in enumerate(rows):
-        doc_tokens = tokenize(f"{r['heading']} {r['content']}")
-        body_tokens = tokenize(r["content"])
-        doc_tf = Counter(doc_tokens)
-        doc_len = max(len(doc_tokens), 1)
-        exact_overlap = len(q_set.intersection(doc_tokens))
-
-        # BM25 score (dampen tiny header/metadata-only chunks so substantive sections rank first)
-        bm25 = 0.0
-        for qt in q_set:
-            f = doc_tf.get(qt, 0)
-            if f > 0:
-                term_idf = idf.get(qt, 1.0)
-                bm25 += term_idf * (f * (k1 + 1)) / (f + k1 * (1 - b + b * (doc_len / avg_len)))
-        if len(body_tokens) < 12:
-            bm25 *= len(body_tokens) / 12.0
-
-        # Vector cosine score
-        stored_vec = json.loads(r["embedding_json"] or "{}")
-        if isinstance(stored_vec, list) and query_dense is not None:
-            vec_sim = _cosine_dense(query_dense, stored_vec)
-        elif isinstance(stored_vec, dict):
-            vec_sim = _cosine_sparse(query_sparse, stored_vec)
-        else:
-            vec_sim = 0.0
-
-        # Heading boost when query explicitly names concepts in section title
-        heading_tokens = set(tokenize(r["heading"]))
-        heading_overlap = len(q_set.intersection(heading_tokens))
-
-        scored.append(
-            {
-                "chunk_id": r["id"],
-                "document_id": r["document_id"],
-                "filename": r["filename"],
-                "section_ref": r["section_ref"],
-                "heading": r["heading"],
-                "content": r["content"],
-                "embedding_backend": r["embedding_backend"],
-                "vec_sim": vec_sim,
-                "bm25": bm25,
-                "exact_overlap": exact_overlap,
-                "heading_overlap": heading_overlap,
-                "body_len": len(body_tokens),
-            }
-        )
-
-    # Reciprocal Rank Fusion across vector ranking and BM25 ranking
-    by_vec = sorted(range(len(scored)), key=lambda i: scored[i]["vec_sim"], reverse=True)
-    by_bm25 = sorted(range(len(scored)), key=lambda i: scored[i]["bm25"], reverse=True)
-    vec_rank = {idx: rank for rank, idx in enumerate(by_vec, start=1)}
-    bm25_rank = {idx: rank for rank, idx in enumerate(by_bm25, start=1)}
+    query_dense = ext[0]
 
     results: list[dict[str, Any]] = []
-    for i, item in enumerate(scored):
-        # Require at least one lexical or meaningful vector match so irrelevant questions fail safely.
-        if item["exact_overlap"] == 0 and item["vec_sim"] < 0.22:
+    for r in rows:
+        stored_vec = json.loads(r["embedding_json"] or "[]")
+        if not isinstance(stored_vec, list) or not stored_vec:
             continue
-        rrf = (1.0 / (60 + vec_rank[i])) + (1.0 / (60 + bm25_rank[i]))
-        bm25_norm = min(1.0, item["bm25"] / 5.0)
-        body_factor = 0.55 if item["body_len"] < 12 else 1.0
-        combined = min(
-            1.0,
-            body_factor * (0.50 * item["vec_sim"] + 0.35 * bm25_norm + 0.15 * min(1.0, item["heading_overlap"] * 0.5) + rrf),
-        )
-        if combined >= threshold:
-            item["score"] = round(combined, 3)
-            results.append(item)
+        vec_sim = _cosine_dense(query_dense, stored_vec)
+        if vec_sim >= threshold:
+            results.append(
+                {
+                    "chunk_id": r["id"],
+                    "document_id": r["document_id"],
+                    "filename": r["filename"],
+                    "section_ref": r["section_ref"],
+                    "heading": r["heading"],
+                    "content": r["content"],
+                    "embedding_backend": r["embedding_backend"],
+                    "vec_sim": vec_sim,
+                    "score": round(vec_sim, 3),
+                }
+            )
 
     results.sort(key=lambda x: x["score"], reverse=True)
+    # Keep only chunks close to the top hit so unrelated policy sections are omitted.
     if results:
-        ratio = 0.88 if results[0]["score"] >= 0.70 else 0.78
-        cutoff = max(threshold, results[0]["score"] * ratio)
+        cutoff = max(threshold, results[0]["score"] * 0.85)
         results = [r for r in results if r["score"] >= cutoff]
     return results[:k]

@@ -151,6 +151,7 @@ def approve_action(conn: sqlite3.Connection, action_id: int, current_role: str) 
     updates: dict[str, Any] = json.loads(row["after_json"])
     before_state: dict[str, Any] = json.loads(row["before_json"])
 
+    # Re-check permissions at approval time so switching to a lower role cannot bypass RBAC.
     perm = check_mutation(
         role=current_role,
         target_type=row["target_type"],
