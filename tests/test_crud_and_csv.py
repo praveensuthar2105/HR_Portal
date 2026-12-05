@@ -90,6 +90,9 @@ def test_messy_csv_preview_and_commit_cleans_on_purpose(client):
     # Row 5: duplicate email of Aarav Patel
     assert rows_by_row_num[5]["status"] == "duplicate"
 
+    # Row 6: "60 days" must parse as 60, NOT 0 ("0 day" substring bug regression check)
+    assert rows_by_row_num[6]["cleaned"]["notice_period_days"] == 60
+
     # Row 12: missing candidate name
     assert rows_by_row_num[12]["status"] == "invalid"
 

@@ -167,7 +167,7 @@ def _clean_notice_days(raw: str) -> tuple[int | None, list[dict[str, str]], list
             diffs.append({"field": "notice_period_days", "raw": raw, "cleaned": "null", "reason": "Unknown availability"})
         return None, diffs, warnings
 
-    if any(k in text for k in ("immediate", "asap", "right away", "available now", "0 day", "0d")):
+    if any(k in text for k in ("immediate", "asap", "right away", "available now")):
         days = 0
     else:
         match = re.search(r"(\d+(?:\.\d+)?)\s*(d|day|days|w|wk|wks|week|weeks|m|mo|mos|month|months)?", text)
