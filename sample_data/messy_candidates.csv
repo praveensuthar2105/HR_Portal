@@ -1,0 +1,13 @@
+Candidate Name,e-mail,Phone #,City,Stage,Notice / Availability,Tech Stack,Exp (yrs),Role Applied,Recruiter Notes
+"  AARAV   patel ",  Aarav.Patel@GMAIL.com ,+91-98765 43210,Bengaluru,phone screen,immediate,Python; FastAPI; SQLite; Docker,2.5 yrs,Backend Eng,Strong API fundamentals
+priya SHARMA,priya.sharma@outlook.com ,(555) 234-5678,  Hyderabad ,Tech Round,2 weeks,Python | LangGraph | RAG | SQL,1.5 years,AI Intern,Built local RAG demo
+  JOHN   doe  ,john.doe@company.io,n/a,Remote,offered,15 days,Go; PostgreSQL; Redis,5+ yrs,Backend Engineer,Final comp review pending
+meera nair,meera.nair@yahoo.com,+91 99887 66554,Kochi,HR Call,1 month,Figma; Design Systems; User Research,4 yrs,Product Designer,Portfolio approved
+  Aarav Patel ,aarav.patel@gmail.com,+91 9876543210,Bengaluru,screening,0 days,Python,2.5,Backend Engineer,Duplicate row from referral tracker
+rohan verma,rohan.verma@gmail.com,98111-22334,Delhi,applied,60 days,Java; Spring Boot; Kafka,6 yrs,Backend Eng,Needs 60-day buyout discussion
+ananya IYER,ananya.iyer@proton.me,+91-91234-56789,Chennai,onsite,ASAP,Python; PyTorch; FastAPI; Eval,2 yrs,Agentic AI Intern,Available immediately for internship
+kabir SINGH,kabir.bad-email,8800112233,Mumbai,declined,TBD,React; Node.js,3 yrs,Backend Eng,Email typo in original sheet
+sara KHAN,sara.khan@gmail.com,+1 (415) 890-1122,San Francisco,interview,14d,Python; SQL; LLM Eval; FastAPI,3.5 yrs,Agentic AI Intern,Completed take-home assignment
+vikram rao,vikram.rao@techmail.in,--,Pune,,45 days,PostgreSQL; Python; Celery,4 yrs,Backend Engineer,Blank stage in spreadsheet
+elena rostova,elena.rostova@design.co,+44 7700 900123,London,joined,0,Figma; Prototyping; Accessibility,5 yrs,Product Designer,Already accepted start date
+  ,missing.name@gmail.com,9998887776,Remote,applied,10 days,Python,1 yr,Backend Eng,Row missing candidate name

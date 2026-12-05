@@ -1,0 +1,413 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>HR Portal — Recruiting Workbench</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <!-- HR Sign-In Screen (Zero Registration Required) -->
+  <div id="login-screen" class="login-overlay">
+    <div class="login-card">
+      <div class="login-brand">
+        <span class="brand-dot"></span>
+        <span>HR Portal</span>
+      </div>
+      <h1>Sign in to Recruiting Workbench</h1>
+      <p class="muted">Pre-seeded HR credentials are ready below — no registration required.</p>
+
+      <form id="login-form" class="stack-md">
+        <label class="field">
+          <span>User ID</span>
+          <input id="login-username" type="text" value="hr@portal.local" placeholder="hr@portal.local or hr" required />
+        </label>
+        <label class="field">
+          <span>Password</span>
+          <input id="login-password" type="password" value="hr1234" placeholder="Enter password" required />
+        </label>
+        <div id="login-error" class="alert-error hidden"></div>
+        <button type="submit" class="btn btn-primary btn-full">Sign In</button>
+      </form>
+
+      <div class="quick-accounts">
+        <div class="quick-label">Quick-fill pre-seeded role accounts:</div>
+        <div class="quick-grid">
+          <button type="button" class="quick-pill" data-user="hr@portal.local" data-pass="hr1234">
+            <strong>HR Recruiter</strong>
+            <code>hr@portal.local / hr1234</code>
+          </button>
+          <button type="button" class="quick-pill" data-user="manager@portal.local" data-pass="manager123">
+            <strong>Hiring Manager</strong>
+            <code>manager@portal.local / manager123</code>
+          </button>
+          <button type="button" class="quick-pill" data-user="viewer@portal.local" data-pass="viewer123">
+            <strong>Audit Viewer</strong>
+            <code>viewer@portal.local / viewer123</code>
+          </button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Main Authenticated Workbench -->
+  <div id="app-shell" class="app-shell hidden">
+    <header class="topbar">
+      <div class="topbar-left">
+        <div class="brand">
+          <span class="brand-dot"></span>
+          <span class="brand-name">HR Portal</span>
+        </div>
+        <div class="kpi-strip">
+          <span class="kpi-pill">Open Jobs <strong id="kpi-jobs">0</strong></span>
+          <span class="kpi-pill">Candidates <strong id="kpi-candidates">0</strong></span>
+          <span class="kpi-pill">Join Soon (&le;30d) <strong id="kpi-soon">0</strong></span>
+          <span class="kpi-pill kpi-warn" id="kpi-pending-pill">Pending Approvals <strong id="kpi-pending">0</strong></span>
+        </div>
+      </div>
+
+      <div class="topbar-right">
+        <span class="mode-badge" id="rag-mode-badge" title="Active RAG & LLM mode">RAG: local-rag</span>
+        <div class="user-badge" id="user-badge">
+          <span id="user-display">HR Lead</span>
+          <span class="role-chip" id="user-role-chip">recruiter</span>
+        </div>
+        <button type="button" id="logout-btn" class="btn btn-ghost btn-sm">Sign Out</button>
+      </div>
+    </header>
+
+    <div class="role-banner" id="role-banner"></div>
+
+    <main class="workspace">
+      <!-- Left Workbench -->
+      <section class="workbench">
+        <nav class="tabs">
+          <button class="tab-btn active" data-tab="candidates">Candidates &amp; Pipeline</button>
+          <button class="tab-btn" data-tab="jobs">Jobs</button>
+          <button class="tab-btn" data-tab="csv">Messy CSV Cleaner</button>
+          <button class="tab-btn" data-tab="policy">Policy RAG &amp; Audit</button>
+        </nav>
+
+        <!-- TAB 1: Candidates & Pipeline -->
+        <div id="tab-candidates" class="tab-panel active">
+          <div class="toolbar">
+            <div class="toolbar-filters">
+              <input id="cand-search" type="search" placeholder="Search name, email, or skills..." />
+              <select id="cand-job-filter">
+                <option value="">All Jobs</option>
+              </select>
+              <select id="cand-stage-filter">
+                <option value="">All Stages</option>
+                <option value="applied">applied</option>
+                <option value="screening">screening</option>
+                <option value="interview">interview</option>
+                <option value="offer">offer</option>
+                <option value="hired">hired</option>
+                <option value="rejected">rejected</option>
+              </select>
+              <label class="checkbox-pill">
+                <input id="cand-soon-filter" type="checkbox" />
+                <span>Join soon (&le;30d)</span>
+              </label>
+            </div>
+            <div class="toolbar-actions">
+              <div class="segmented">
+                <button type="button" id="view-table-btn" class="seg-btn active">Table</button>
+                <button type="button" id="view-kanban-btn" class="seg-btn">Kanban</button>
+              </div>
+              <button type="button" id="add-candidate-btn" class="btn btn-primary">+ Add Candidate</button>
+            </div>
+          </div>
+
+          <div id="candidates-empty" class="empty-state hidden">
+            <h3>No candidates yet</h3>
+            <p>Database starts clean. Import the messy sample spreadsheet in <strong>Messy CSV Cleaner</strong> or add a candidate manually.</p>
+            <button type="button" class="btn btn-primary" id="goto-csv-btn">Open Messy CSV Cleaner</button>
+          </div>
+
+          <div id="candidates-table-wrap" class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>Candidate</th>
+                  <th>Role</th>
+                  <th>Stage</th>
+                  <th>Notice</th>
+                  <th>Skills</th>
+                  <th>Source</th>
+                  <th>HR Check</th>
+                </tr>
+              </thead>
+              <tbody id="candidates-tbody"></tbody>
+            </table>
+          </div>
+
+          <div id="candidates-kanban" class="kanban-board hidden"></div>
+        </div>
+
+        <!-- TAB 2: Jobs -->
+        <div id="tab-jobs" class="tab-panel">
+          <div class="toolbar">
+            <div>
+              <h2 class="panel-title">Open &amp; Tracked Roles</h2>
+              <p class="muted">Create roles manually or auto-create them when importing cleaned CSV rows.</p>
+            </div>
+            <button type="button" id="add-job-btn" class="btn btn-primary">+ New Job</button>
+          </div>
+          <div id="jobs-empty" class="empty-state hidden">
+            <h3>No jobs created yet</h3>
+            <p>Create a job opening or load the sample messy CSV with auto-job creation enabled.</p>
+          </div>
+          <div id="jobs-grid" class="jobs-grid"></div>
+        </div>
+
+        <!-- TAB 3: Messy CSV Cleaner -->
+        <div id="tab-csv" class="tab-panel">
+          <div class="csv-uploader card">
+            <div>
+              <h2 class="panel-title">Messy Spreadsheet Cleaner</h2>
+              <p class="muted">Upload a messy CSV or load <code>sample_data/messy_candidates.csv</code> to preview intentional field normalization, stage mapping, and duplicate detection before committing.</p>
+            </div>
+            <div class="csv-controls">
+              <input id="csv-file-input" type="file" accept=".csv" />
+              <button type="button" id="csv-preview-btn" class="btn btn-secondary">Preview Uploaded CSV</button>
+              <button type="button" id="csv-sample-btn" class="btn btn-primary">Load Sample Messy CSV</button>
+            </div>
+          </div>
+
+          <div id="csv-report" class="hidden">
+            <div class="csv-summary-bar" id="csv-summary-bar"></div>
+            <div class="csv-header-map" id="csv-header-map"></div>
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>Import</th>
+                    <th>Row</th>
+                    <th>Status</th>
+                    <th>Cleaned Candidate</th>
+                    <th>Before &rarr; After Diffs</th>
+                  </tr>
+                </thead>
+                <tbody id="csv-preview-tbody"></tbody>
+              </table>
+            </div>
+            <div class="csv-commit-bar">
+              <label class="checkbox-pill">
+                <input id="csv-create-jobs" type="checkbox" checked />
+                <span>Auto-create missing jobs referenced in CSV</span>
+              </label>
+              <button type="button" id="csv-commit-btn" class="btn btn-primary">Confirm &amp; Import Clean Rows</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- TAB 4: Policy RAG & Audit -->
+        <div id="tab-policy" class="tab-panel">
+          <div class="split-cards">
+            <div class="card">
+              <div class="card-head">
+                <div>
+                  <h2 class="panel-title">Policy RAG Knowledge Base</h2>
+                  <p class="muted">Word (<code>.docx</code>), PDF, Markdown, or Text policies are chunked and embedded in SQLite. Default <code>hiring_policy.docx</code> embeddings are pre-seeded on startup.</p>
+                </div>
+              </div>
+              <div class="csv-controls">
+                <input id="policy-file-input" type="file" accept=".docx,.pdf,.md,.txt" />
+                <button type="button" id="policy-upload-btn" class="btn btn-primary">Upload &amp; Embed Policy</button>
+                <button type="button" id="policy-sample-btn" class="btn btn-secondary">Ensure Sample Word Doc</button>
+              </div>
+              <div id="policies-list" class="policies-list"></div>
+              <div id="policy-chunks-box" class="chunks-box hidden"></div>
+            </div>
+
+            <div class="card">
+              <h2 class="panel-title">Pending Safe Actions Queue</h2>
+              <p class="muted">HR can inspect and approve or reject chatbot-proposed database changes here or inline in chat.</p>
+              <div id="pending-actions-list" class="stack-sm"></div>
+            </div>
+          </div>
+
+          <div class="card mt-md">
+            <h2 class="panel-title">Immutable Audit Log</h2>
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>Time</th>
+                    <th>Role</th>
+                    <th>Via</th>
+                    <th>Entity</th>
+                    <th>Summary</th>
+                    <th>Change</th>
+                  </tr>
+                </thead>
+                <tbody id="audit-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Right Docked AI Copilot -->
+      <aside class="copilot">
+        <div class="copilot-head">
+          <div>
+            <h2>AI Recruiting Copilot</h2>
+            <p class="muted">Hybrid RAG + live SQLite • Proposes safe updates for approval</p>
+          </div>
+        </div>
+
+        <div class="prompt-chips">
+          <button type="button" class="chip" data-prompt="Who can join soon?">Who can join soon?</button>
+          <button type="button" class="chip" data-prompt="What is our fast-track joining policy?">Fast-track policy?</button>
+          <button type="button" class="chip" data-prompt="Move Aarav Patel to interview">Move Aarav to interview</button>
+          <button type="button" class="chip" data-prompt="What is the CEO's salary?">CEO salary? (unknown)</button>
+        </div>
+
+        <div id="chat-messages" class="chat-messages">
+          <div class="msg msg-bot">
+            <div class="msg-meta"><span>Copilot</span><span class="tag">local-rag</span></div>
+            <div class="msg-body">
+              Ask me about candidate availability, pipeline status, or rules from the pre-seeded Word hiring policy (<code>hiring_policy.docx</code>).
+              If you ask me to update a record, I will check your role permissions and show a <strong>Before &rarr; After</strong> approval card first.
+            </div>
+          </div>
+        </div>
+
+        <form id="chat-form" class="chat-input-bar">
+          <input id="chat-input" type="text" placeholder="Ask live data, policy RAG, or request a safe update..." required />
+          <button type="submit" class="btn btn-primary">Send</button>
+        </form>
+      </aside>
+    </main>
+  </div>
+
+  <!-- Candidate HR Check / Edit Drawer -->
+  <div id="candidate-drawer" class="drawer hidden">
+    <div class="drawer-backdrop" id="drawer-backdrop"></div>
+    <div class="drawer-panel">
+      <div class="drawer-head">
+        <div>
+          <h2 id="drawer-title">Candidate Check</h2>
+          <p class="muted" id="drawer-subtitle"></p>
+        </div>
+        <button type="button" id="drawer-close" class="btn btn-ghost btn-sm">Close</button>
+      </div>
+      <form id="candidate-form" class="stack-sm">
+        <input type="hidden" id="cand-id" />
+        <div class="form-grid">
+          <label class="field">
+            <span>Full Name *</span>
+            <input id="cand-name" type="text" required />
+          </label>
+          <label class="field">
+            <span>Job Opening</span>
+            <select id="cand-job"></select>
+          </label>
+          <label class="field">
+            <span>Email</span>
+            <input id="cand-email" type="email" />
+          </label>
+          <label class="field">
+            <span>Phone</span>
+            <input id="cand-phone" type="text" />
+          </label>
+          <label class="field">
+            <span>Stage</span>
+            <select id="cand-stage">
+              <option value="applied">applied</option>
+              <option value="screening">screening</option>
+              <option value="interview">interview</option>
+              <option value="offer">offer</option>
+              <option value="hired">hired</option>
+              <option value="rejected">rejected</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>Notice Period (days)</span>
+            <input id="cand-notice" type="number" min="0" max="365" />
+          </label>
+          <label class="field">
+            <span>Location</span>
+            <input id="cand-location" type="text" />
+          </label>
+          <label class="field">
+            <span>Experience (years)</span>
+            <input id="cand-exp" type="number" step="0.5" min="0" max="60" />
+          </label>
+        </div>
+        <label class="field">
+          <span>Skills</span>
+          <input id="cand-skills" type="text" placeholder="Python, FastAPI, SQL" />
+        </label>
+        <label class="field">
+          <span>Recruiter / HR Notes</span>
+          <textarea id="cand-notes" rows="3"></textarea>
+        </label>
+        <div class="drawer-actions">
+          <button type="button" id="cand-delete-btn" class="btn btn-danger hidden">Delete</button>
+          <button type="submit" id="cand-save-btn" class="btn btn-primary">Save Changes</button>
+        </div>
+      </form>
+      <div id="cand-audit-section" class="mt-md hidden">
+        <h3>Candidate Audit History</h3>
+        <div id="cand-audit-list" class="stack-xs"></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Job Modal -->
+  <div id="job-modal" class="drawer hidden">
+    <div class="drawer-backdrop" id="job-backdrop"></div>
+    <div class="drawer-panel">
+      <div class="drawer-head">
+        <h2 id="job-modal-title">New Job</h2>
+        <button type="button" id="job-close" class="btn btn-ghost btn-sm">Close</button>
+      </div>
+      <form id="job-form" class="stack-sm">
+        <input type="hidden" id="job-id" />
+        <label class="field">
+          <span>Job Title *</span>
+          <input id="job-title" type="text" required />
+        </label>
+        <div class="form-grid">
+          <label class="field">
+            <span>Department</span>
+            <input id="job-dept" type="text" value="Engineering" />
+          </label>
+          <label class="field">
+            <span>Location</span>
+            <input id="job-loc" type="text" value="Remote" />
+          </label>
+          <label class="field">
+            <span>Status</span>
+            <select id="job-status">
+              <option value="open">open</option>
+              <option value="paused">paused</option>
+              <option value="closed">closed</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>Headcount</span>
+            <input id="job-headcount" type="number" min="1" value="1" />
+          </label>
+        </div>
+        <label class="field">
+          <span>Description</span>
+          <textarea id="job-desc" rows="3"></textarea>
+        </label>
+        <div class="drawer-actions">
+          <button type="submit" class="btn btn-primary">Save Job</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <div id="toast" class="toast hidden"></div>
+  <script src="/static/app.js"></script>
+</body>
+</html>
