@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import difflib
 import json
 import re
 import sqlite3
@@ -12,6 +13,7 @@ import httpx
 from app import actions, rag
 from app.config import Settings, get_settings
 from app.models import HIRING_STAGES, JOB_STATUSES, ChatResponse, Citation
+from app.permissions import check_mutation
 
 STAGE_SYNONYMS: dict[str, str] = {
     "applied": "applied",
@@ -64,14 +66,31 @@ def _find_candidate_in_text(text: str, candidates: list[dict[str, Any]]) -> dict
             if c["id"] == cid:
                 return c
 
-    # Full name or partial unique name match
+    # Full name or partial unique name match (first or last name)
     for c in candidates:
         if c["full_name"].lower() in lowered:
             return c
     for c in candidates:
-        first = c["full_name"].split()[0].lower()
-        if len(first) >= 3 and re.search(rf"\b{re.escape(first)}\b", lowered):
-            return c
+        for part in c["full_name"].split():
+            if len(part) >= 3 and re.search(rf"\b{re.escape(part.lower())}\b", lowered):
+                return c
+    return None
+
+
+def _suggest_candidate(text: str, candidates: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """Return closest candidate on minor typos (e.g. 'onkar' -> 'Omkar Kulkarni')."""
+    words = [w for w in re.findall(r"[a-z]{3,}", text.lower()) if w not in {"remove", "delete", "drop", "candidate", "name", "move", "update", "fix"}]
+    if not words:
+        return None
+    part_map: dict[str, dict[str, Any]] = {}
+    for c in candidates:
+        for part in c["full_name"].lower().split():
+            if len(part) >= 3:
+                part_map[part] = c
+    for w in words:
+        matches = difflib.get_close_matches(w, list(part_map.keys()), n=1, cutoff=0.75)
+        if matches:
+            return part_map[matches[0]]
     return None
 
 
@@ -99,31 +118,119 @@ def _try_detect_mutation(
     """Detect simple mutation requests and route them strictly through Safe Actions."""
     lowered = message.strip().lower()
 
-    # Guardrail: detect explicit requests to edit protected fields or delete records
+    # Guardrail + Safe Action: delete candidate or job (requires recruiter role + explicit approval)
     if re.search(r"\b(delete|remove|drop)\b", lowered):
         cand = _find_candidate_in_text(message, candidates)
         job = _find_job_in_text(message, jobs)
-        target_type = "job" if job and not cand else "candidate"
-        target_id = (job["id"] if target_type == "job" and job else (cand["id"] if cand else 1))
-        _, denial = actions.propose_action(
-            conn,
-            role=role,
-            action_type="delete",
-            target_type=target_type,
-            target_id=target_id,
-            updates={},
-            summary=f"Delete {target_type} #{target_id}",
-        )
-        if denial:
+        wants_job = bool(job) or any(w in lowered for w in ("job", "role", "position", "opening"))
+
+        if job and (not cand or wants_job):
+            proposed, denial = actions.propose_action(
+                conn,
+                role=role,
+                action_type="delete",
+                target_type="job",
+                target_id=job["id"],
+                updates={},
+                summary=f"Delete job #{job['id']} ({job['title']})",
+            )
+            if denial:
+                return ChatResponse(
+                    answer=f"Permission denied: {denial}",
+                    mode="safe-action-guard",
+                    citations=[Citation(kind="job", id=str(job["id"]), label=f"Job #{job['id']}: {job['title']}")],
+                    permission_denied=True,
+                )
             return ChatResponse(
-                answer=f"Action blocked: {denial}",
+                answer=f"I prepared a Safe Action to **delete job '{job['title']}'**. Review carefully and click **Approve & Apply** to confirm.",
+                mode="safe-action-proposal",
+                citations=[Citation(kind="job", id=str(job["id"]), label=f"Job #{job['id']}: {job['title']}")],
+                proposed_action=proposed,
+            )
+
+        if cand:
+            proposed, denial = actions.propose_action(
+                conn,
+                role=role,
+                action_type="delete",
+                target_type="candidate",
+                target_id=cand["id"],
+                updates={},
+                summary=f"Delete candidate #{cand['id']} ({cand['full_name']})",
+            )
+            if denial:
+                return ChatResponse(
+                    answer=f"Permission denied: {denial}",
+                    mode="safe-action-guard",
+                    citations=[Citation(kind="candidate", id=str(cand["id"]), label=f"Candidate #{cand['id']}: {cand['full_name']}")],
+                    permission_denied=True,
+                )
+            return ChatResponse(
+                answer=f"I prepared a Safe Action to **delete candidate '{cand['full_name']}'**. Review carefully and click **Approve & Apply** to confirm.",
+                mode="safe-action-proposal",
+                citations=[Citation(kind="candidate", id=str(cand["id"]), label=f"Candidate #{cand['id']}: {cand['full_name']}")],
+                proposed_action=proposed,
+            )
+
+        suggestion = _suggest_candidate(message, candidates)
+        hint = f" Did you mean **{suggestion['full_name']}** (`Candidate #{suggestion['id']}`)?" if suggestion else ""
+        return ChatResponse(
+            answer=f"I couldn't find that exact {'job' if wants_job else 'candidate'} in the live database.{hint}",
+            mode="safe-action-guard",
+            permission_denied=False,
+        )
+
+    # Safe Action: create a new job role
+    if re.search(r"\b(add|create|open|post)\b", lowered) and re.search(r"\b(job|role|position|opening)\b", lowered):
+        perm = check_mutation(role=role, target_type="job", action_type="create", updates={"title": "check"})
+        if not perm.allowed:
+            return ChatResponse(
+                answer=f"Permission denied: {perm.reason}",
                 mode="safe-action-guard",
                 permission_denied=True,
             )
+        title_match = re.search(
+            r"(?:\b(?:job|role|position|opening)\b\s*(?::|-|called|named)?\s+|\b(?:add|create|open|post)\s+(?:a\s+|new\s+)?(?:job|role|position|opening)?\s*(?::|-)?\s*)([A-Za-z0-9][A-Za-z0-9 ,/&+\-]{2,100})$",
+            message.strip(),
+            re.IGNORECASE,
+        )
+        raw_title = title_match.group(1).strip() if title_match else ""
+        # Filter out generic words like "role" / "new job role" when no real title was supplied
+        if not raw_title or raw_title.lower() in {"job", "role", "job role", "new job", "new job role", "a job", "a new job", "position", "opening"}:
+            return ChatResponse(
+                answer="To create a job via Safe Actions, include the title (for example: `Create job: Data Analyst` or `Add new job Staff Engineer`), or click **+ New Job** in the **Jobs** tab.",
+                mode="safe-action-guard",
+            )
+        dept = "Engineering"
+        loc = "Remote"
+        in_match = re.search(r"\s+in\s+([^,]+?)(?:,\s*(.+))?$", raw_title, re.IGNORECASE)
+        if in_match:
+            raw_title = raw_title[: in_match.start()].strip()
+            dept = in_match.group(1).strip() or dept
+            if in_match.group(2):
+                loc = in_match.group(2).strip() or loc
+        updates = {
+            "title": raw_title,
+            "department": dept,
+            "location": loc,
+            "status": "open",
+            "headcount": 1,
+        }
+        proposed, denial = actions.propose_action(
+            conn,
+            role=role,
+            action_type="create",
+            target_type="job",
+            target_id=None,
+            updates=updates,
+            summary=f"Create new job '{raw_title}' ({dept}, {loc})",
+        )
+        if denial:
+            return ChatResponse(answer=f"Permission denied: {denial}", mode="safe-action-guard", permission_denied=True)
         return ChatResponse(
-            answer="For safety, bulk or chatbot-triggered deletions are disabled. Please review and delete individual records from the UI if authorized.",
-            mode="safe-action-guard",
-            permission_denied=True,
+            answer=f"I prepared a Safe Action to create the job **{raw_title}** (`{dept}`, `{loc}`). Click **Approve & Apply** to add it.",
+            mode="safe-action-proposal",
+            proposed_action=proposed,
         )
 
     if re.search(r"\b(change|set|update)\b.*\b(id|created_at|source)\b", lowered):
@@ -133,19 +240,21 @@ def _try_detect_mutation(
             permission_denied=True,
         )
 
-    # 1) Move candidate to stage: e.g., "move Priya Sharma to interview"
+    # 1) Move candidate to stage: e.g., "move Priya Sharma to interview", "give omkar to offer"
+    is_question = "?" in lowered or re.match(r"^(can|should|could|would|what|who|which|why|when|how|is|are|does|do)\b", lowered) is not None
     move_match = re.search(
-        r"\b(?:move|advance|set|update|promote|reject)\b.+\b(?:to|as|stage)\s+([a-z ]+?)(?:\s+stage)?[.!?]*$",
+        r"\b(?:move|advance|set|update|promote|give|put|send|shift|transition|mark|hire|reject)\b.+\b(?:to|in|into|as|for|stage)\s+([a-z ]+?)(?:\s+(?:stage|phase|round))?[.!]*$",
         lowered,
     )
-    if move_match or ("move " in lowered and any(s in lowered for s in STAGE_SYNONYMS)):
+    has_stage_verb = re.search(r"\b(?:move|advance|promote|give|put|send|shift|transition|mark|hire|reject)\b", lowered) is not None
+    if not is_question and (move_match or (has_stage_verb and any(re.search(rf"\b{re.escape(s)}\b", lowered) for s in STAGE_SYNONYMS))):
         cand = _find_candidate_in_text(message, candidates)
         target_stage = None
         if move_match:
             candidate_stage_phrase = move_match.group(1).strip()
             target_stage = STAGE_SYNONYMS.get(candidate_stage_phrase)
         if not target_stage:
-            for syn, canonical in STAGE_SYNONYMS.items():
+            for syn, canonical in sorted(STAGE_SYNONYMS.items(), key=lambda kv: len(kv[0]), reverse=True):
                 if re.search(rf"\b{re.escape(syn)}\b", lowered):
                     target_stage = canonical
                     break
@@ -338,12 +447,17 @@ def _build_citations_from_answer(
                 )
             )
 
+    seen_policy_keys: set[str] = set()
     for ch in chunks:
         if ch["section_ref"] in answer or ch["filename"].lower() in lowered:
+            pkey = f"{ch['document_id']}:{ch['section_ref']}"
+            if pkey in seen_policy_keys:
+                continue
+            seen_policy_keys.add(pkey)
             citations.append(
                 Citation(
                     kind="policy",
-                    id=f"{ch['document_id']}:{ch['section_ref']}",
+                    id=pkey,
                     label=f"Policy: {ch['filename']} {ch['section_ref']}",
                     detail=f"{ch['heading']} — {ch['content'][:160]}",
                     score=ch["score"],
@@ -427,7 +541,7 @@ def _call_external_llm(
         f"- Candidate #{c['id']}: {c['full_name']} | stage={c['current_stage']} | "
         f"notice_days={c['notice_period_days']} | job={c.get('job_title') or 'Unassigned'} | "
         f"skills={c['skills'] or 'N/A'} | location={c['location'] or 'N/A'} | notes={c['notes'] or 'None'}"
-        for c in candidates[:30]
+        for c in candidates[:100]
     ]
     job_lines = [
         f"- Job #{j['id']}: {j['title']} | dept={j['department']} | status={j['status']} | candidates={j['candidate_count']}"

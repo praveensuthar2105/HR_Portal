@@ -136,3 +136,62 @@ def test_hr_can_fix_candidate_email_via_safe_action_while_manager_is_blocked(cli
     client.post(f"/api/actions/{hr_prop['proposed_action']['id']}/approve", headers=hr_headers)
     updated = client.get(f"/api/candidates/{cand['id']}", headers=hr_headers).json()["candidate"]
     assert updated["email"] == "kabir.singh@gmail.com"
+
+
+def test_create_and_delete_safe_actions_and_typo_suggestion(client):
+    hr_headers = auth_headers(client, "hr@portal.local", "hr1234")
+    hm_headers = auth_headers(client, "manager@portal.local", "manager123")
+
+    # 1. Generic "add new job role" gives helpful guidance instead of "I do not know"
+    prompt_hint = client.post("/api/chat", headers=hr_headers, json={"message": "add new job role"}).json()
+    assert "include the title" in prompt_hint["answer"].lower()
+
+    # 2. Create job with title via Safe Action approval
+    create_prop = client.post(
+        "/api/chat",
+        headers=hr_headers,
+        json={"message": "Create job: Data Engineer in Data Platform, Remote"},
+    ).json()
+    assert create_prop["proposed_action"]["action_type"] == "create"
+    assert client.get("/api/jobs", headers=hr_headers).json() == []
+
+    approve_create = client.post(
+        f"/api/actions/{create_prop['proposed_action']['id']}/approve",
+        headers=hr_headers,
+    )
+    assert approve_create.status_code == 200
+    jobs = client.get("/api/jobs", headers=hr_headers).json()
+    assert len(jobs) == 1
+    assert jobs[0]["title"] == "Data Engineer"
+
+    # 3. Hiring manager cannot delete job; HR can propose & approve delete
+    hm_del = client.post("/api/chat", headers=hm_headers, json={"message": "Delete Data Engineer role"}).json()
+    assert hm_del["permission_denied"] is True
+
+    del_prop = client.post("/api/chat", headers=hr_headers, json={"message": "Delete Data Engineer role"}).json()
+    assert del_prop["proposed_action"]["action_type"] == "delete"
+    assert del_prop["proposed_action"]["after_state"] == {"deleted": True}
+
+    approve_del = client.post(f"/api/actions/{del_prop['proposed_action']['id']}/approve", headers=hr_headers)
+    assert approve_del.status_code == 200
+    assert client.get("/api/jobs", headers=hr_headers).json() == []
+
+    # 4. Typo in candidate name ("onkar") suggests "Omkar Kulkarni" instead of targeting candidate #1
+    client.post(
+        "/api/candidates",
+        headers=hr_headers,
+        json={"full_name": "Aarav Patel", "email": "aarav@example.com"},
+    )
+    client.post(
+        "/api/candidates",
+        headers=hr_headers,
+        json={"full_name": "Omkar Kulkarni", "email": "omkar@example.com"},
+    )
+    typo_resp = client.post("/api/chat", headers=hr_headers, json={"message": "remove candidate name onkar"}).json()
+    assert typo_resp["proposed_action"] is None
+    assert "Omkar Kulkarni" in typo_resp["answer"]
+    assert "already has those values" not in typo_resp["answer"]
+
+    # 5. Natural phrasing "give omkar to offer" proposes Safe Action without executing yet
+    give_offer = client.post("/api/chat", headers=hr_headers, json={"message": "give omkar to offer"}).json()
+    assert give_offer["proposed_action"]["after_state"] == {"current_stage": "offer"}

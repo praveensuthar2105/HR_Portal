@@ -546,14 +546,31 @@ function appendChatMessage(roleType, content, meta = {}) {
   if (roleType === "user") {
     div.innerHTML = `<div class="msg-meta"><span>You (${escapeHtml(state.user?.role || "")})</span></div><div class="msg-body">${escapeHtml(content)}</div>`;
   } else {
-    const citationsHtml = (meta.citations || [])
-      .map(
-        (cit) =>
-          `<button type="button" class="citation-pill" data-kind="${escapeHtml(cit.kind)}" data-id="${escapeHtml(cit.id)}" title="${escapeHtml(cit.detail || "")}">${escapeHtml(cit.label)}${
-            cit.score ? ` • ${cit.score}` : ""
-          }</button>`
-      )
-      .join("");
+    const allCitations = meta.citations || [];
+    const policyAndJob = allCitations.filter((c) => c.kind !== "candidate");
+    const candCitations = allCitations.filter((c) => c.kind === "candidate");
+    const visibleCands = candCitations.length > 4 ? candCitations.slice(0, 3) : candCitations;
+    const hiddenCands = candCitations.length > 4 ? candCitations.slice(3) : [];
+
+    const renderPill = (cit) =>
+      `<button type="button" class="citation-pill" data-kind="${escapeHtml(cit.kind)}" data-id="${escapeHtml(cit.id)}" title="${escapeHtml(cit.detail || "")}">${escapeHtml(cit.label)}${
+        cit.score ? ` • ${cit.score}` : ""
+      }</button>`;
+
+    const citationsHtml = allCitations.length
+      ? `<div class="citations-section">
+           <div class="citations-label">Sources</div>
+           <div class="citations-row">
+             ${[...policyAndJob, ...visibleCands].map(renderPill).join("")}
+             ${
+               hiddenCands.length
+                 ? `<button type="button" class="citation-pill citation-more-btn">+${hiddenCands.length} more candidates</button>
+                    <span class="hidden-cands hidden">${hiddenCands.map(renderPill).join("")}</span>`
+                 : ""
+             }
+           </div>
+         </div>`
+      : "";
     let actionHtml = "";
     if (meta.proposed_action) {
       const a = meta.proposed_action;
@@ -576,7 +593,7 @@ function appendChatMessage(roleType, content, meta = {}) {
     div.innerHTML = `
       <div class="msg-meta"><span>Copilot</span><span class="tag">${escapeHtml(meta.mode || "rag")}</span></div>
       <div class="msg-body">${renderMarkdown(content)}</div>
-      ${citationsHtml ? `<div class="citations-row">${citationsHtml}</div>` : ""}
+      ${citationsHtml}
       ${actionHtml}
     `;
   }
@@ -995,6 +1012,13 @@ document.addEventListener("DOMContentLoaded", async () => {
     const rejectBtn = e.target.closest(".action-reject-btn");
     if (rejectBtn) {
       await handleActionDecision(Number(rejectBtn.dataset.id), "reject", rejectBtn.closest(".approval-card"));
+      return;
+    }
+    const moreBtn = e.target.closest(".citation-more-btn");
+    if (moreBtn) {
+      const hiddenSpan = moreBtn.nextElementSibling;
+      if (hiddenSpan) hiddenSpan.classList.remove("hidden");
+      moreBtn.remove();
       return;
     }
     const citPill = e.target.closest(".citation-pill");

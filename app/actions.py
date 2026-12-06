@@ -90,15 +90,27 @@ def propose_action(
     if target_type not in ("candidate", "job"):
         return None, f"Unsupported target type '{target_type}'."
 
-    if target_id is None:
-        return None, f"Target {target_type} ID is required."
-
-    current = _fetch_entity(conn, target_type, target_id)
-    before_subset = {k: current.get(k) for k in updates}
-    after_subset = dict(updates)
-
-    if before_subset == after_subset:
-        return None, f"No changes needed: {target_type} #{target_id} already has those values."
+    if action_type == "create":
+        before_subset: dict[str, Any] = {}
+        after_subset = dict(updates)
+        target_id = None
+    else:
+        if target_id is None:
+            return None, f"Target {target_type} ID is required."
+        current = _fetch_entity(conn, target_type, target_id)
+        if action_type == "delete":
+            label_key = "full_name" if target_type == "candidate" else "title"
+            state_key = "current_stage" if target_type == "candidate" else "status"
+            before_subset = {
+                label_key: current.get(label_key),
+                state_key: current.get(state_key),
+            }
+            after_subset = {"deleted": True}
+        else:
+            before_subset = {k: current.get(k) for k in updates}
+            after_subset = dict(updates)
+            if before_subset == after_subset:
+                return None, f"No changes needed: {target_type} #{target_id} already has those values."
 
     now = utc_now()
     cursor = conn.execute(
@@ -163,12 +175,35 @@ def approve_action(conn: sqlite3.Connection, action_id: int, current_role: str) 
 
     table = "candidates" if row["target_type"] == "candidate" else "jobs"
     target_id = row["target_id"]
-    _fetch_entity(conn, row["target_type"], target_id)
-
     now = utc_now()
-    assignments = ", ".join(f"{col} = ?" for col in updates)
-    params = list(updates.values()) + [now, target_id]
-    conn.execute(f"UPDATE {table} SET {assignments}, updated_at = ? WHERE id = ?", params)
+
+    if row["action_type"] == "delete":
+        _fetch_entity(conn, row["target_type"], target_id)
+        conn.execute(f"DELETE FROM {table} WHERE id = ?", (target_id,))
+    elif row["action_type"] == "create" and row["target_type"] == "job":
+        cur = conn.execute(
+            """
+            INSERT INTO jobs (title, department, location, status, headcount, description, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                updates.get("title", "New Role"),
+                updates.get("department", "Engineering"),
+                updates.get("location", "Remote"),
+                updates.get("status", "open"),
+                updates.get("headcount", 1),
+                updates.get("description", ""),
+                now,
+                now,
+            ),
+        )
+        target_id = cur.lastrowid
+        conn.execute("UPDATE pending_actions SET target_id = ? WHERE id = ?", (target_id, action_id))
+    else:
+        _fetch_entity(conn, row["target_type"], target_id)
+        assignments = ", ".join(f"{col} = ?" for col in updates)
+        params = list(updates.values()) + [now, target_id]
+        conn.execute(f"UPDATE {table} SET {assignments}, updated_at = ? WHERE id = ?", params)
 
     conn.execute(
         "UPDATE pending_actions SET status = 'approved', resolved_at = ? WHERE id = ?",
